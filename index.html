@@ -742,7 +742,7 @@ button.party-row-btn:disabled { opacity: 0.6; cursor: default; }
       </header>
       <main id="ds-screens">
         <section id="ds-top-wrap" aria-label="Game Viewport">
-          <canvas id="game-canvas" width="256" height="192"></canvas>
+          <canvas id="game-canvas" width="512" height="384"></canvas>
         </section>
         <section id="ds-bottom" aria-label="DS Command and Interface Panel"></section>
       </main>
@@ -1504,11 +1504,16 @@ const AudioEngine = (() => {
 
 
 // ============================================================================
-// POKEMATH: PIXEL-ART SPRITE ENGINE, 12 MULTI-PART CREATURES & TILESETS
+// POKEMATH: 32-BIT PIXEL-ART RASTER ENGINE, 12 MULTI-PART CREATURES & TILESETS
 // ============================================================================
-// Hand-crafted pixel matrices baked into crisp offscreen canvases at startup.
-// Supports Gen V hybrid part-based skeletal animation (independent body, head,
-// tail, wings/aura, and limb layers with pivot points & front/back perspectives).
+// True 32-bit RGBA pixel-art sprite synthesis (GBA / Nintendo DS Gen V craft):
+//  - Integer pixel buffers with zero vector anti-aliasing blur
+//  - Directional 3D lighting ramps (highlight -> mid -> shadow -> core -> rim)
+//  - Classic Bayer 2x2 pixel-art dithering between shading bands
+//  - Selective colored outlines ("sel-out") darkened & hue-shifted per edge
+//  - Expressive multi-pixel glossy eyes & 32-bit RGBA translucent elemental glows
+//  - Native 64x64 multi-part creature rigs, 32x42 characters, 64x84 bosses,
+//    and 32x32 shaded overworld tilesets!
 // ============================================================================
 
 const TYPE_META = {
@@ -1529,1022 +1534,947 @@ function makeCanvas(w, h) {
   return { c, ctx };
 }
 
-function bakeGrid(rows, palette) {
-  const h = rows.length;
-  const w = rows.reduce((m, r) => Math.max(m, r.length), 0);
-  const { c, ctx } = makeCanvas(w, h);
-  for (let y = 0; y < h; y++) {
-    const row = rows[y];
-    for (let x = 0; x < row.length; x++) {
-      const ch = row[x];
-      if (ch === "." || ch === " ") continue;
-      const col = palette[ch];
-      if (!col) continue;
-      ctx.fillStyle = col;
-      ctx.fillRect(x, y, 1, 1);
+// ============================================================================
+// 32-BIT PIXEL BUFFER ENGINE (Pixel32)
+// Operates strictly on integer pixels in an RGBA Uint8ClampedArray + metadata
+// for directional 32-bit shading, Bayer dithering, and selective outlines!
+// ============================================================================
+function hexToRgb(hex) {
+  const h = hex.replace("#", "");
+  const n = parseInt(h, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function clampByte(v) { return v < 0 ? 0 : (v > 255 ? 255 : v | 0); }
+
+function mixRgb(a, b, t) {
+  return [
+    clampByte(a[0] + (b[0] - a[0]) * t),
+    clampByte(a[1] + (b[1] - a[1]) * t),
+    clampByte(a[2] + (b[2] - a[2]) * t)
+  ];
+}
+
+// Build a rich 6-tone 32-bit pixel-art ramp from a base hex color (hue-shifted!)
+// [0: outline, 1: deep shadow, 2: shadow, 3: midtone, 4: highlight, 5: specular]
+function makeRamp(baseHex, outlineHex = null, hiHex = null) {
+  const base = hexToRgb(baseHex);
+  const coolDark = [18, 16, 42];
+  const warmLight = [255, 250, 224];
+  return [
+    outlineHex ? hexToRgb(outlineHex) : mixRgb(base, [14, 12, 28], 0.76),
+    mixRgb(base, coolDark, 0.48),
+    mixRgb(base, coolDark, 0.24),
+    base,
+    hiHex ? hexToRgb(hiHex) : mixRgb(base, warmLight, 0.34),
+    hiHex ? mixRgb(hexToRgb(hiHex), [255, 255, 255], 0.5) : mixRgb(base, [255, 255, 255], 0.68)
+  ];
+}
+
+const BAYER2 = [[0, 2], [3, 1]];
+
+class Pixel32 {
+  constructor(w, h) {
+    this.w = w;
+    this.h = h;
+    this.data = new Uint8ClampedArray(w * h * 4);
+    this.solid = new Uint8Array(w * h); // 1 = normal pixel (receives sel-out), 2 = translucent/glow (no harsh outline)
+    this.outCol = new Uint8ClampedArray(w * h * 3); // preferred colored outline per pixel
+  }
+
+  inBounds(x, y) { return x >= 0 && y >= 0 && x < this.w && y < this.h; }
+
+  setPx(x, y, rgb, alpha = 255, outlineRgb = null, mode = 1) {
+    x = Math.round(x); y = Math.round(y);
+    if (!this.inBounds(x, y)) return;
+    const i = y * this.w + x;
+    const i4 = i * 4;
+    if (alpha >= 255 || this.data[i4 + 3] === 0) {
+      this.data[i4] = rgb[0];
+      this.data[i4 + 1] = rgb[1];
+      this.data[i4 + 2] = rgb[2];
+      this.data[i4 + 3] = clampByte(alpha);
+    } else {
+      const a = alpha / 255;
+      this.data[i4]     = clampByte(rgb[0] * a + this.data[i4]     * (1 - a));
+      this.data[i4 + 1] = clampByte(rgb[1] * a + this.data[i4 + 1] * (1 - a));
+      this.data[i4 + 2] = clampByte(rgb[2] * a + this.data[i4 + 2] * (1 - a));
+      this.data[i4 + 3] = clampByte(Math.max(this.data[i4 + 3], alpha));
+    }
+    if (mode > 0) this.solid[i] = Math.max(this.solid[i], mode);
+    const o = outlineRgb || mixRgb(rgb, [14, 14, 30], 0.72);
+    this.outCol[i * 3] = o[0];
+    this.outCol[i * 3 + 1] = o[1];
+    this.outCol[i * 3 + 2] = o[2];
+  }
+
+  // Shaded 3D pixel-art ellipse with key-light + Bayer 2x2 dithering + bounce rim!
+  fillShadedEllipse(cx, cy, rx, ry, ramp, opts = {}) {
+    const {
+      lightX = -0.42, lightY = -0.48,
+      alpha = 255, mode = 1,
+      rimRgb = null,
+      flat = false,
+      stripe = null // optional (x, y, nx, ny) => altRamp
+    } = opts;
+    const x0 = Math.floor(cx - rx - 1), x1 = Math.ceil(cx + rx + 1);
+    const y0 = Math.floor(cy - ry - 1), y1 = Math.ceil(cy + ry + 1);
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const nx = (x - cx) / rx;
+        const ny = (y - cy) / ry;
+        const d2 = nx * nx + ny * ny;
+        if (d2 > 1.0) continue;
+        const useRamp = (stripe && stripe(x, y, nx, ny)) || ramp;
+        if (flat) {
+          this.setPx(x, y, useRamp[3], alpha, useRamp[0], mode);
+          continue;
+        }
+        const nz = Math.sqrt(Math.max(0, 1 - d2));
+        // Directional 32-bit key light (upper-left)
+        const dot = Math.max(-1, Math.min(1, nx * lightX + ny * lightY + nz * 0.72));
+        // Map dot (-0.4..1.0) into ramp levels 1..5 with crisp Bayer 2x2 pixel dithering!
+        const lvlFloat = 1.0 + Math.max(0, Math.min(1, (dot + 0.32) / 1.25)) * 3.85;
+        const baseLvl = Math.floor(lvlFloat);
+        const frac = lvlFloat - baseLvl;
+        const dither = (BAYER2[y & 1][x & 1] + 0.5) / 4;
+        const idx = Math.max(1, Math.min(5, baseLvl + (frac > dither ? 1 : 0)));
+        let rgb = useRamp[idx];
+        // Subtle 32-bit cool/elemental rim light on lower-right edge
+        if (rimRgb && d2 > 0.72 && (nx > 0.35 || ny > 0.45)) {
+          rgb = mixRgb(rgb, rimRgb, 0.38);
+        }
+        this.setPx(x, y, rgb, alpha, useRamp[0], mode);
+      }
     }
   }
-  return c;
+
+  // Shaded 3D pixel-art capsule / limb / tail segment between two points
+  fillShadedCapsule(x1, y1, x2, y2, r1, r2, ramp, opts = {}) {
+    const steps = Math.max(4, Math.ceil(Math.hypot(x2 - x1, y2 - y1) * 1.8));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = x1 + (x2 - x1) * t;
+      const y = y1 + (y2 - y1) * t;
+      const r = r1 + (r2 - r1) * t;
+      this.fillShadedEllipse(x, y, r, r, ramp, opts);
+    }
+  }
+
+  // Shaded pixel-art polygon (ears, wings, crystals, horns, flame tongues, leaf blades!)
+  fillShadedPoly(pts, ramp, opts = {}) {
+    const { lightDirX = -0.5, lightDirY = -0.6, alpha = 255, mode = 1, glowCenter = false } = opts;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const [px, py] of pts) {
+      if (px < minX) minX = px; if (px > maxX) maxX = px;
+      if (py < minY) minY = py; if (py > maxY) maxY = py;
+    }
+    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+    const rx = Math.max(1, (maxX - minX) / 2), ry = Math.max(1, (maxY - minY) / 2);
+
+    for (let y = Math.floor(minY); y <= Math.ceil(maxY); y++) {
+      for (let x = Math.floor(minX); x <= Math.ceil(maxX); x++) {
+        // Point-in-polygon ray cast
+        let inside = false;
+        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+          const xi = pts[i][0], yi = pts[i][1], xj = pts[j][0], yj = pts[j][1];
+          const intersect = ((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) || 1e-6) + xi);
+          if (intersect) inside = !inside;
+        }
+        if (!inside) continue;
+        const nx = (x - cx) / rx, ny = (y - cy) / ry;
+        let t;
+        if (glowCenter) {
+          t = Math.max(0, 1 - Math.hypot(nx, ny) * 0.85);
+        } else {
+          t = Math.max(0, Math.min(1, 0.55 + nx * lightDirX * 0.5 + ny * lightDirY * 0.5));
+        }
+        const lvlFloat = 1.1 + t * 3.7;
+        const baseLvl = Math.floor(lvlFloat);
+        const dither = (BAYER2[y & 1][x & 1] + 0.5) / 4;
+        const idx = Math.max(1, Math.min(5, baseLvl + ((lvlFloat - baseLvl) > dither ? 1 : 0)));
+        this.setPx(x, y, ramp[idx], alpha, ramp[0], mode);
+      }
+    }
+  }
+
+  // Shaded pixel rectangle (armor plates, buildings, pixel details)
+  fillShadedRect(x, y, w, h, ramp, opts = {}) {
+    const { bevel = true, alpha = 255, mode = 1 } = opts;
+    for (let yy = 0; yy < h; yy++) {
+      for (let xx = 0; xx < w; xx++) {
+        let idx = 3;
+        if (bevel) {
+          if (yy === 0 || xx === 0) idx = 4;
+          if (yy === 0 && xx === 0) idx = 5;
+          if (yy === h - 1 || xx === w - 1) idx = 2;
+          if (yy === h - 1 && xx === w - 1) idx = 1;
+        }
+        this.setPx(x + xx, y + yy, ramp[idx], alpha, ramp[0], mode);
+      }
+    }
+  }
+
+  // Expressive 32-bit glossy creature eye (white sclera, vivid iris, pupil, specular glint!)
+  drawEye(x, y, irisHex, size = "md", facingLeft = true) {
+    const dark = [16, 18, 32];
+    const white = [252, 254, 255];
+    const iris = hexToRgb(irisHex);
+    const irisHi = mixRgb(iris, white, 0.52);
+    if (size === "sm") {
+      // 3x3 crisp glossy eye
+      this.setPx(x, y, dark); this.setPx(x + 1, y, dark); this.setPx(x + 2, y, dark);
+      this.setPx(x, y + 1, facingLeft ? iris : white);
+      this.setPx(x + 1, y + 1, dark);
+      this.setPx(x + 2, y + 1, facingLeft ? white : iris);
+      this.setPx(x, y + 2, irisHi); this.setPx(x + 1, y + 2, iris); this.setPx(x + 2, y + 2, white);
+      // Specular catchlight
+      this.setPx(x + (facingLeft ? 1 : 1), y + 1, white);
+      this.setPx(x + (facingLeft ? 0 : 2), y + 1, dark);
+    } else {
+      // 4x5 full 32-bit expressive anime/creature eye!
+      for (let dx = 0; dx < 4; dx++) this.setPx(x + dx, y, dark);
+      this.setPx(x, y + 1, facingLeft ? dark : white);
+      this.setPx(x + 1, y + 1, white); // big catchlight!
+      this.setPx(x + 2, y + 1, dark);
+      this.setPx(x + 3, y + 1, facingLeft ? white : dark);
+
+      this.setPx(x, y + 2, facingLeft ? iris : white);
+      this.setPx(x + 1, y + 2, dark);
+      this.setPx(x + 2, y + 2, iris);
+      this.setPx(x + 3, y + 2, facingLeft ? white : iris);
+
+      this.setPx(x, y + 3, irisHi);
+      this.setPx(x + 1, y + 3, irisHi);
+      this.setPx(x + 2, y + 3, iris);
+      this.setPx(x + 3, y + 3, white);
+
+      this.setPx(x + 1, y + 4, dark);
+      this.setPx(x + 2, y + 4, dark);
+    }
+  }
+
+  // Selective 32-bit pixel-art outline ("sel-out"): bright dark-hue on top/left,
+  // deep shadow outline on bottom/right!
+  applySelOut() {
+    const { w, h, data, solid, outCol } = this;
+    const copy = new Uint8ClampedArray(data);
+    const dirs = [[0, -1], [-1, 0], [1, 0], [0, 1]];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (solid[i] !== 0) continue; // already filled
+        // Check 4-neighbors for solid=1 pixel
+        let found = -1, topLit = false;
+        for (let d = 0; d < 4; d++) {
+          const nx = x + dirs[d][0], ny = y + dirs[d][1];
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          const ni = ny * w + nx;
+          if (solid[ni] === 1) {
+            found = ni;
+            if (d === 3 || d === 2) topLit = true; // edge is above or left of interior
+            break;
+          }
+        }
+        if (found >= 0) {
+          const i4 = i * 4;
+          let r = outCol[found * 3], g = outCol[found * 3 + 1], b = outCol[found * 3 + 2];
+          if (topLit) {
+            // Subtle sel-out brightening on top-left lit rim!
+            r = clampByte(r + 18); g = clampByte(g + 15); b = clampByte(b + 14);
+          } else {
+            r = clampByte(r * 0.72); g = clampByte(g * 0.72); b = clampByte(b * 0.78);
+          }
+          copy[i4] = r; copy[i4 + 1] = g; copy[i4 + 2] = b; copy[i4 + 3] = 255;
+        }
+      }
+    }
+    this.data.set(copy);
+  }
+
+  toCanvas() {
+    const { c, ctx } = makeCanvas(this.w, this.h);
+    const img = ctx.createImageData(this.w, this.h);
+    img.data.set(this.data);
+    ctx.putImageData(img, 0, 0);
+    return c;
+  }
+
+  toWhiteCanvas() {
+    const { c, ctx } = makeCanvas(this.w, this.h);
+    const img = ctx.createImageData(this.w, this.h);
+    for (let i = 0; i < this.data.length; i += 4) {
+      if (this.data[i + 3] > 40) {
+        img.data[i] = 255; img.data[i + 1] = 255; img.data[i + 2] = 255; img.data[i + 3] = this.data[i + 3];
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return c;
+  }
 }
 
 // ============================================================================
-// 12 ORIGINAL COLLECTIBLE CREATURES (MULTI-PART PIXEL ART)
+// 12 ORIGINAL 32-BIT COLLECTIBLE CREATURES (NATIVE 64x64 MULTI-PART RIGS!)
 // ============================================================================
-// Every creature faces LEFT by default in front-view (for upper-right enemy).
-// For the player's foreground view (lower-left), the renderer flips it toward
-// the enemy and uses back-view layering & rim shading so it feels authentically
-// 3/4 back-facing like Gen V!
-// Each part has: grid (string[]), x, y (offset inside 36x36 local rig),
-// px, py (pivot), and anim parameters (bobY, rotAmp, speed, phase).
+// Every creature has up to 5 independent 32-bit pixel-art layers:
+//   tail, wings, limbs, body, head
+// with pivot coordinates in a 64x64 rig, sel-out shading, glossy 32-bit eyes,
+// and translucent RGBA elemental glow layers!
 // ============================================================================
-
 const CREATURES = [
-  // 1. PYROFOX (Fire, Starter)
   {
-    id: "pyrofox",
-    num: 1,
-    name: "Pyrofox",
-    type: "Fire",
-    baseHp: 56,
-    baseAtk: 18,
-    rarity: "Starter",
-    starter: true,
+    id: "pyrofox", num: 1, name: "Pyrofox", type: "Fire",
+    baseHp: 56, baseAtk: 18, rarity: "Starter", starter: true,
     description: "An agile ember fox whose flickering twin ears calculate sparks before it leaps.",
-    palette: {
-      o: "#2c1118", // deep maroon outline
-      d: "#b8321b", // crimson shadow
-      m: "#f05a28", // bright flame orange
-      h: "#ff9e3d", // bright peach highlight
-      y: "#ffe46b", // golden flame core
-      w: "#fff6d6", // cream belly/ruff
-      e: "#1e1b2e", // eye pupil
-      g: "#5ce1e6"  // eye glint
-    },
-    parts: {
-      tail: {
-        x: 20, y: 8, px: 2, py: 13, rotAmp: 0.22, bobY: 0.6, speed: 5.5, phase: 0.8,
-        grid: [
-          ".....oo.....",
-          "....oyyo....",
-          "...oyhhyo...",
-          "...oyhmmo...",
-          "..omhymmdo..",
-          "..omymmmmo..",
-          ".oommmddmo..",
-          ".oymmdddmo..",
-          "..ommdddo...",
-          "..omdddo....",
-          ".oomddo.....",
-          ".omddo......",
-          ".ooodo......",
-          "..ooo......."
-        ]
-      },
-      limbs: {
-        x: 9, y: 22, px: 8, py: 0, rotAmp: 0.04, bobY: 0.2, speed: 4.0, phase: 0,
-        grid: [
-          "..ooo....ooo..",
-          ".ommdo..ommdo.",
-          ".ommdo..ommdo.",
-          ".odddo..odddo.",
-          ".oooo....oooo."
-        ]
-      },
-      body: {
-        x: 10, y: 15, px: 8, py: 6, rotAmp: 0.03, bobY: 0.9, speed: 4.0, phase: 0,
-        grid: [
-          "...ooooooo....",
-          "..owwmmhmmo...",
-          ".owwwmmmmmdo..",
-          ".owwmmmmmmddo.",
-          ".oommmmmmmddo.",
-          "..ommmmmmdddo.",
-          "..odmmmmmddo..",
-          "...oddddddo...",
-          "....oooooo...."
-        ]
-      },
-      head: {
-        x: 4, y: 5, px: 10, py: 11, rotAmp: 0.07, bobY: 1.1, speed: 4.0, phase: 0.4,
-        grid: [
-          ".oo.......oo..",
-          "oyyo.....oyyo.",
-          "oymmo...ommyo.",
-          "omhmmo.omhmmo.",
-          ".ommmmooommmo.",
-          ".oomhhhhhmmo..",
-          "oomhhmmmmmmmo.",
-          "omhmemmmmmdmo.",
-          "omhgemmmmmdmo.",
-          "oommwwwwmmddo.",
-          ".oowwwwwwddo..",
-          "..ooooooooo..."
-        ]
-      }
+    buildParts() {
+      const coat = makeRamp("#f05a28", "#3b1014", "#ffa94d");
+      const cream = makeRamp("#fff1cc", "#5c341d", "#ffffff");
+      const flame = makeRamp("#ff8c1a", "#7c1d0e", "#fff066");
+      const darkFur = makeRamp("#b83018", "#2d0c12", "#ef5a32");
+      const parts = {};
+
+      // Blazing multi-tongue fox tail
+      let p = new Pixel32(28, 30);
+      p.fillShadedEllipse(14, 15, 10, 11, flame, { alpha: 90, mode: 2 }); // 32-bit translucent fire aura
+      p.fillShadedCapsule(4, 24, 16, 10, 4.5, 8, coat);
+      p.fillShadedPoly([[12, 14], [19, 2], [23, 12], [17, 21]], flame);
+      p.fillShadedPoly([[8, 12], [12, 3], [16, 11], [11, 17]], makeRamp("#ffe44d", "#9a3412", "#ffffff"));
+      p.fillShadedPoly([[14, 16], [26, 9], [23, 19], [14, 22]], flame);
+      p.applySelOut();
+      parts.tail = { p, x: 37, y: 12, px: 4, py: 24, rotAmp: 0.2, bobY: 1.0, speed: 5.5, phase: 0.8 };
+
+      // Nimble legs & paws
+      p = new Pixel32(30, 18);
+      p.fillShadedCapsule(7, 2, 6, 13, 3.8, 3.2, coat);
+      p.fillShadedEllipse(5, 14, 4.2, 2.6, darkFur);
+      p.fillShadedCapsule(22, 2, 23, 13, 3.8, 3.2, coat);
+      p.fillShadedEllipse(22, 14, 4.2, 2.6, darkFur);
+      p.applySelOut();
+      parts.limbs = { p, x: 16, y: 40, px: 15, py: 2, rotAmp: 0.04, bobY: 0.3, speed: 4.0, phase: 0 };
+
+      // Sleek fox torso + fluffy cream chest ruff
+      p = new Pixel32(32, 24);
+      p.fillShadedEllipse(17, 13, 12.5, 9, coat, { rimRgb: [255, 224, 102] });
+      p.fillShadedEllipse(9, 12, 7.5, 7, cream);
+      p.fillShadedPoly([[4, 9], [1, 14], [7, 17], [11, 14]], cream);
+      p.applySelOut();
+      parts.body = { p, x: 16, y: 26, px: 16, py: 12, rotAmp: 0.03, bobY: 1.4, speed: 4.0, phase: 0 };
+
+      // Detailed fox head with twin flame-tipped ears & expressive cyan-glint eye
+      p = new Pixel32(32, 28);
+      // Left & right big fox ears
+      p.fillShadedPoly([[6, 14], [2, 2], [13, 8]], coat);
+      p.fillShadedPoly([[6, 11], [4, 4], [10, 8]], flame);
+      p.fillShadedPoly([[18, 12], [26, 1], [27, 13]], coat);
+      p.fillShadedPoly([[20, 10], [25, 3], [25, 11]], flame);
+      // Cranium + cheek fluff + pointed muzzle
+      p.fillShadedEllipse(16, 16, 10.5, 9.2, coat, { rimRgb: [255, 210, 90] });
+      p.fillShadedEllipse(8, 19, 6.2, 4.4, cream);
+      p.fillShadedEllipse(19, 20, 6.5, 4.5, cream);
+      p.fillShadedPoly([[22, 16], [29, 17], [24, 22]], coat); // cheek tuft
+      p.setPx(3, 18, [30, 18, 24]); p.setPx(4, 18, [30, 18, 24]); // cute button nose
+      p.drawEye(10, 13, "#38bdf8", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 6, y: 8, px: 19, py: 22, rotAmp: 0.07, bobY: 1.7, speed: 4.0, phase: 0.4 };
+      return parts;
     }
   },
 
-  // 2. AQUALOT (Water, Starter)
   {
-    id: "aqualot",
-    num: 2,
-    name: "Aqualot",
-    type: "Water",
-    baseHp: 62,
-    baseAtk: 16,
-    rarity: "Starter",
-    starter: true,
+    id: "aqualot", num: 2, name: "Aqualot", type: "Water",
+    baseHp: 62, baseAtk: 16, rarity: "Starter", starter: true,
     description: "A buoyant river axolotl whose coral gill-frills ripple in perfect wave ratios.",
-    palette: {
-      o: "#10233d", // deep navy outline
-      d: "#1d6fa5", // ocean shadow
-      m: "#38a9e8", // sky cerulean
-      h: "#85e3ff", // bright aqua highlight
-      w: "#e0f7ff", // pearl belly
-      c: "#ff6b8b", // coral gill mid
-      k: "#ffacc0", // coral highlight
-      e: "#0f172a"  // dark eye
-    },
-    parts: {
-      tail: {
-        x: 20, y: 13, px: 1, py: 7, rotAmp: 0.24, bobY: 0.5, speed: 4.8, phase: 1.0,
-        grid: [
-          ".......ooo..",
-          ".....oohhho.",
-          "....ohhmmhho",
-          "...ohmmmdmho",
-          "..oommmddmho",
-          ".oommmmdddo.",
-          ".ommmmdddo..",
-          "..ooddddo...",
-          "....oooo...."
-        ]
-      },
-      wings: {
-        // coral gill frills behind head!
-        x: 3, y: 6, px: 10, py: 7, rotAmp: 0.14, bobY: 1.0, speed: 5.5, phase: 0.3,
-        grid: [
-          "..oo......oo..",
-          ".okco....ocko.",
-          "ookco....ockoo",
-          ".ooco....ocoo.",
-          "ookco....ockoo",
-          ".ooco....ocoo.",
-          "..ooo....ooo.."
-        ]
-      },
-      limbs: {
-        x: 9, y: 22, px: 8, py: 0, rotAmp: 0.04, bobY: 0.2, speed: 3.6, phase: 0,
-        grid: [
-          ".oooo....oooo.",
-          "ommmmo..ommmmo",
-          "oddddo..oddddo",
-          ".oooo....oooo."
-        ]
-      },
-      body: {
-        x: 9, y: 15, px: 8, py: 6, rotAmp: 0.03, bobY: 1.0, speed: 3.6, phase: 0,
-        grid: [
-          "...ooooooo....",
-          "..ohmmmmhmo...",
-          ".ohwwwwwmmdo..",
-          ".owwwwwwmmddo.",
-          ".owwwwwwmmddo.",
-          "..owwwwwmdddo.",
-          "..odmmmmdddo..",
-          "...oddddddo...",
-          "....oooooo...."
-        ]
-      },
-      head: {
-        x: 5, y: 7, px: 8, py: 9, rotAmp: 0.06, bobY: 1.1, speed: 3.6, phase: 0.4,
-        grid: [
-          "...ooooooo....",
-          "..ohhhhhhmo...",
-          ".ohhhmmmmhmo..",
-          "ohhhmmmmmmmmo.",
-          "ohmemmmmmmdmo.",
-          "ohwmmmmmmmdmo.",
-          "oommmkmmmdmdo.",
-          ".oommmmmdddo..",
-          "..ooooooooo..."
-        ]
-      }
+    buildParts() {
+      const aqua = makeRamp("#38a9e8", "#0d2440", "#9beeff");
+      const pearl = makeRamp("#e2f8ff", "#1e5b88", "#ffffff");
+      const coral = makeRamp("#ff5c8a", "#5c132d", "#ffbfd1");
+      const fin = makeRamp("#5ce1e6", "#0e4d64", "#d9ffff");
+      const parts = {};
+
+      // Swirling translucent river-wave tail
+      let p = new Pixel32(28, 24);
+      p.fillShadedEllipse(16, 12, 11, 8, fin, { alpha: 110, mode: 2 });
+      p.fillShadedCapsule(3, 16, 20, 10, 4.5, 6.2, aqua);
+      p.fillShadedPoly([[12, 7], [24, 3], [26, 13], [14, 16]], fin, { alpha: 230 });
+      p.applySelOut();
+      parts.tail = { p, x: 37, y: 24, px: 3, py: 15, rotAmp: 0.24, bobY: 0.9, speed: 4.8, phase: 1.0 };
+
+      // Branched coral gill-frills (wings layer behind head!)
+      p = new Pixel32(36, 24);
+      const frills = [
+        [[10, 12], [1, 4], [5, 13]], [[10, 14], [1, 12], [6, 17]], [[11, 16], [3, 20], [9, 19]],
+        [[25, 12], [34, 4], [30, 13]], [[25, 14], [34, 12], [29, 17]], [[24, 16], [32, 20], [26, 19]]
+      ];
+      for (const f of frills) p.fillShadedPoly(f, coral);
+      p.applySelOut();
+      parts.wings = { p, x: 4, y: 9, px: 18, py: 14, rotAmp: 0.13, bobY: 1.5, speed: 5.4, phase: 0.3 };
+
+      // Webbed river paws
+      p = new Pixel32(30, 16);
+      p.fillShadedEllipse(7, 8, 5.2, 4.5, aqua);
+      p.fillShadedEllipse(22, 8, 5.2, 4.5, aqua);
+      p.applySelOut();
+      parts.limbs = { p, x: 16, y: 42, px: 15, py: 2, rotAmp: 0.04, bobY: 0.2, speed: 3.6, phase: 0 };
+
+      // Plump cerulean body + pearl belly
+      p = new Pixel32(32, 24);
+      p.fillShadedEllipse(16, 13, 12.5, 9.5, aqua, { rimRgb: [155, 238, 255] });
+      p.fillShadedEllipse(12, 14, 8.5, 7, pearl);
+      p.applySelOut();
+      parts.body = { p, x: 16, y: 27, px: 16, py: 12, rotAmp: 0.03, bobY: 1.5, speed: 3.6, phase: 0 };
+
+      // Cheerful wide axolotl head + glossy eyes + smile
+      p = new Pixel32(30, 24);
+      p.fillShadedEllipse(15, 13, 12, 9.5, aqua, { rimRgb: [170, 242, 255] });
+      p.fillShadedEllipse(13, 17, 7, 3.8, pearl);
+      p.drawEye(8, 10, "#1d4ed8", "md", true);
+      p.setPx(6, 16, hexToRgb("#ff7aa2")); p.setPx(7, 16, hexToRgb("#ff7aa2")); // blush
+      p.setPx(9, 17, [16, 36, 64]); p.setPx(10, 18, [16, 36, 64]); p.setPx(11, 18, [16, 36, 64]); p.setPx(12, 17, [16, 36, 64]); // smile
+      p.applySelOut();
+      parts.head = { p, x: 7, y: 11, px: 16, py: 18, rotAmp: 0.06, bobY: 1.7, speed: 3.6, phase: 0.4 };
+      return parts;
     }
   },
 
-  // 3. FLORABUD (Nature, Starter)
   {
-    id: "florabud",
-    num: 3,
-    name: "Florabud",
-    type: "Nature",
-    baseHp: 66,
-    baseAtk: 15,
-    rarity: "Starter",
-    starter: true,
+    id: "florabud", num: 3, name: "Florabud", type: "Nature",
+    baseHp: 66, baseAtk: 15, rarity: "Starter", starter: true,
     description: "A tranquil forest sproutling that blooms brighter whenever both sides of an equation balance.",
-    palette: {
-      o: "#132a17", // deep forest outline
-      d: "#27733a", // dark leaf green
-      m: "#48b85a", // vibrant leaf mid
-      h: "#97e874", // sunlit sprout highlight
-      w: "#f0f7d4", // cream face/chest
-      p: "#ff7ab6", // blossom pink
-      y: "#ffe46b", // pollen gold
-      e: "#1f2937"  // dark eye
-    },
-    parts: {
-      tail: {
-        x: 21, y: 12, px: 2, py: 8, rotAmp: 0.18, bobY: 0.5, speed: 4.2, phase: 0.7,
-        grid: [
-          "....ooo.....",
-          "...oppyo....",
-          "..opppppo...",
-          "..oompmmo...",
-          ".oomhmmmmo..",
-          ".ommmdddo...",
-          "..oodddo....",
-          "...oooo....."
-        ]
-      },
-      wings: {
-        // leafy cape fronds
-        x: 11, y: 11, px: 4, py: 6, rotAmp: 0.16, bobY: 0.9, speed: 3.8, phase: 0.5,
-        grid: [
-          "......ooooo...",
-          "....oohhhmmo..",
-          "...ohhhmmmddo.",
-          "..ohhmmmmdddo.",
-          ".oommmmddddo..",
-          "..oodddddoo...",
-          "....ooooo....."
-        ]
-      },
-      limbs: {
-        x: 9, y: 22, px: 8, py: 0, rotAmp: 0.03, bobY: 0.2, speed: 3.4, phase: 0,
-        grid: [
-          "..ooo....ooo..",
-          ".ommdo..ommdo.",
-          ".odddo..odddo.",
-          ".oooo....oooo."
-        ]
-      },
-      body: {
-        x: 9, y: 15, px: 8, py: 6, rotAmp: 0.03, bobY: 0.9, speed: 3.4, phase: 0,
-        grid: [
-          "...ooooooo....",
-          "..ohmmmmhmo...",
-          ".ohwwwwwmmdo..",
-          ".owwwwwwmmddo.",
-          ".omwwwwmmmddo.",
-          "..ommmmmmdddo.",
-          "..odmmmmmddo..",
-          "...oddddddo...",
-          "....oooooo...."
-        ]
-      },
-      head: {
-        x: 5, y: 4, px: 8, py: 11, rotAmp: 0.07, bobY: 1.0, speed: 3.4, phase: 0.4,
-        grid: [
-          ".....oo.oo....",
-          "....ohhooho...",
-          "....ohmmhmo...",
-          ".....ooddo....",
-          "..ooohhhmmoo..",
-          ".ohhhmmmmmmmo.",
-          "ohwwmmmmmmmdo.",
-          "owwemmmmmmdmo.",
-          "owwmmmmmmmddo.",
-          ".owwwwwmmddo..",
-          "..ooooooooo..."
-        ]
-      }
+    buildParts() {
+      const leaf = makeRamp("#46b858", "#122b16", "#a4f07d");
+      const deepLeaf = makeRamp("#247a38", "#0e2212", "#62d46a");
+      const cream = makeRamp("#eff7d2", "#3a5724", "#ffffff");
+      const petal = makeRamp("#ff73b3", "#63193f", "#ffcce6");
+      const gold = makeRamp("#facc15", "#78490a", "#fef9c3");
+      const parts = {};
+
+      // Blooming rose-bud tail
+      let p = new Pixel32(22, 22);
+      p.fillShadedCapsule(3, 15, 11, 10, 3.5, 4.5, deepLeaf);
+      p.fillShadedEllipse(14, 9, 6.2, 6.2, petal);
+      p.fillShadedEllipse(14, 7, 2.8, 2.8, gold);
+      p.applySelOut();
+      parts.tail = { p, x: 40, y: 22, px: 3, py: 15, rotAmp: 0.18, bobY: 0.8, speed: 4.2, phase: 0.7 };
+
+      // Overlapping veined leaf-cape wings
+      p = new Pixel32(28, 22);
+      p.fillShadedPoly([[4, 10], [25, 3], [22, 13], [6, 17]], leaf);
+      p.fillShadedPoly([[5, 13], [26, 11], [19, 20], [5, 18]], deepLeaf);
+      p.applySelOut();
+      parts.wings = { p, x: 24, y: 20, px: 4, py: 12, rotAmp: 0.16, bobY: 1.4, speed: 3.8, phase: 0.5 };
+
+      // Sturdy forest legs
+      p = new Pixel32(28, 16);
+      p.fillShadedCapsule(7, 2, 7, 12, 3.6, 3.2, deepLeaf);
+      p.fillShadedCapsule(20, 2, 20, 12, 3.6, 3.2, deepLeaf);
+      p.applySelOut();
+      parts.limbs = { p, x: 17, y: 42, px: 14, py: 2, rotAmp: 0.03, bobY: 0.2, speed: 3.4, phase: 0 };
+
+      // Sproutling torso
+      p = new Pixel32(30, 24);
+      p.fillShadedEllipse(15, 13, 12, 9.5, leaf, { rimRgb: [164, 240, 125] });
+      p.fillShadedEllipse(11, 13, 7.5, 7, cream);
+      p.applySelOut();
+      parts.body = { p, x: 16, y: 27, px: 15, py: 12, rotAmp: 0.03, bobY: 1.4, speed: 3.4, phase: 0 };
+
+      // Sprout-crowned woodland fawn head
+      p = new Pixel32(30, 30);
+      // Twin sprout leaves on crown
+      p.fillShadedPoly([[14, 10], [7, 2], [15, 5]], leaf);
+      p.fillShadedPoly([[15, 10], [23, 2], [18, 8]], deepLeaf);
+      p.fillShadedEllipse(15, 18, 10.5, 9, leaf);
+      p.fillShadedEllipse(10, 20, 6.2, 5.4, cream);
+      p.drawEye(9, 16, "#d97706", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 8, y: 5, px: 16, py: 23, rotAmp: 0.07, bobY: 1.5, speed: 3.4, phase: 0.4 };
+      return parts;
     }
   },
 
-  // 4. VOLTLYNX (Electric, Common)
   {
-    id: "voltlynx",
-    num: 4,
-    name: "Voltlynx",
-    type: "Electric",
-    baseHp: 52,
-    baseAtk: 19,
-    rarity: "Common",
+    id: "voltlynx", num: 4, name: "Voltlynx", type: "Electric",
+    baseHp: 52, baseAtk: 19, rarity: "Common",
     description: "A crackle-coated wildcat that sprints along static arcs across Balance Meadow.",
-    palette: {
-      o: "#1a1830", // navy outline
-      d: "#c27c0e", // amber shadow
-      m: "#f7c427", // electric gold
-      h: "#fff282", // bright spark yellow
-      b: "#33417a", // storm-navy stripes
-      c: "#4df4ff", // electric cyan glow
-      e: "#111827"
-    },
-    parts: {
-      tail: {
-        x: 20, y: 8, px: 2, py: 12, rotAmp: 0.28, bobY: 0.4, speed: 7.2, phase: 0.2,
-        grid: [
-          "......oooo..",
-          ".....ohhhco.",
-          "....ohmmco..",
-          "...ohmmco...",
-          "..ohhmmmmo..",
-          "...ooodmmo..",
-          "....ohmmo...",
-          "...ohmdo....",
-          "..ohmdo.....",
-          ".oomdo......",
-          ".ooodo......",
-          "..ooo......."
-        ]
-      },
-      limbs: {
-        x: 8, y: 21, px: 8, py: 0, rotAmp: 0.05, bobY: 0.2, speed: 5.0, phase: 0,
-        grid: [
-          "..ooo....ooo..",
-          ".ombbo..ombbo.",
-          ".ommdo..ommdo.",
-          ".odddo..odddo.",
-          ".oooo....oooo."
-        ]
-      },
-      body: {
-        x: 9, y: 15, px: 8, py: 6, rotAmp: 0.04, bobY: 0.8, speed: 5.0, phase: 0,
-        grid: [
-          "..oooooooo....",
-          ".ohmmbbmmmo...",
-          "ohmmmbbmmmddo.",
-          "ommmmbbmmmddo.",
-          ".ommmmmmmdddo.",
-          "..ommbmmdddo..",
-          "..odddddddo...",
-          "...ooooooo...."
-        ]
-      },
-      head: {
-        x: 4, y: 5, px: 9, py: 10, rotAmp: 0.08, bobY: 1.0, speed: 5.0, phase: 0.4,
-        grid: [
-          ".oo.......oo..",
-          "ocho.....ohco.",
-          "obmmo...ommbo.",
-          "ommhmo.omhmmo.",
-          ".ommmmooommmo.",
-          "oomhhhhhhhmmo.",
-          "omhcmemmmmdmo.",
-          "omhhmmmmmbdmo.",
-          "oommhhmmmbbdo.",
-          ".oommmmmdddo..",
-          "..ooooooooo..."
-        ]
-      }
+    buildParts() {
+      const gold = makeRamp("#f7c427", "#1c1836", "#fff699");
+      const navy = makeRamp("#33417a", "#111329", "#7486cc");
+      const cyan = makeRamp("#38f2ff", "#0e4866", "#e0ffff");
+      const parts = {};
+
+      // Jagged zigzag plasma-bolt tail!
+      let p = new Pixel32(28, 30);
+      p.fillShadedEllipse(16, 12, 10, 10, cyan, { alpha: 75, mode: 2 });
+      p.fillShadedPoly([[3, 26], [13, 15], [9, 14], [22, 2], [25, 7], [15, 16], [19, 18], [7, 28]], gold);
+      p.fillShadedPoly([[18, 6], [23, 2], [25, 7], [20, 10]], cyan);
+      p.applySelOut();
+      parts.tail = { p, x: 38, y: 12, px: 4, py: 25, rotAmp: 0.25, bobY: 0.7, speed: 7.2, phase: 0.2 };
+
+      // Charged lynx legs
+      p = new Pixel32(30, 18);
+      p.fillShadedCapsule(7, 2, 6, 13, 3.6, 3.0, gold);
+      p.fillShadedRect(4, 7, 5, 3, navy, { bevel: false });
+      p.fillShadedCapsule(22, 2, 23, 13, 3.6, 3.0, gold);
+      p.fillShadedRect(20, 7, 5, 3, navy, { bevel: false });
+      p.applySelOut();
+      parts.limbs = { p, x: 16, y: 40, px: 15, py: 2, rotAmp: 0.05, bobY: 0.3, speed: 5.0, phase: 0 };
+
+      // Striped electric lynx torso
+      p = new Pixel32(32, 22);
+      p.fillShadedEllipse(16, 11, 13, 8.2, gold, {
+        rimRgb: [77, 244, 255],
+        stripe: (x, y) => (x >= 13 && x <= 16 && y < 12) || (x >= 20 && x <= 23 && y < 13) ? navy : null
+      });
+      p.applySelOut();
+      parts.body = { p, x: 16, y: 27, px: 16, py: 11, rotAmp: 0.04, bobY: 1.2, speed: 5.0, phase: 0 };
+
+      // Fierce bolt-eared lynx head
+      p = new Pixel32(32, 28);
+      p.fillShadedPoly([[7, 13], [2, 1], [13, 8]], navy);
+      p.fillShadedPoly([[6, 10], [4, 3], [10, 8]], cyan);
+      p.fillShadedPoly([[19, 12], [27, 1], [27, 13]], navy);
+      p.fillShadedPoly([[21, 10], [25, 3], [25, 11]], cyan);
+      p.fillShadedEllipse(16, 16, 10.5, 9, gold, { rimRgb: [103, 232, 249] });
+      p.fillShadedPoly([[21, 15], [30, 17], [22, 21]], gold); // spiky cheek tuft
+      p.drawEye(9, 13, "#06b6d4", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 6, y: 8, px: 18, py: 21, rotAmp: 0.08, bobY: 1.5, speed: 5.0, phase: 0.4 };
+      return parts;
     }
   },
 
-  // 5. PEBBLOR (Earth, Common)
   {
-    id: "pebblor",
-    num: 5,
-    name: "Pebblor",
-    type: "Earth",
-    baseHp: 68,
-    baseAtk: 15,
-    rarity: "Common",
+    id: "pebblor", num: 5, name: "Pebblor", type: "Earth",
+    baseHp: 68, baseAtk: 15, rarity: "Common",
     description: "An amber-crested mineral tortoise whose symmetrical shell embodies algebraic balance.",
-    palette: {
-      o: "#1f1612", // dark stone outline
-      d: "#5c4a3e", // basalt shadow
-      m: "#8f7968", // warm slate rock
-      h: "#c4b29f", // stone highlight
-      a: "#f59e0b", // glowing amber crystal
-      y: "#fde68a", // amber specular
-      e: "#111827"
-    },
-    parts: {
-      wings: {
-        // dorsal amber crystals
-        x: 10, y: 6, px: 8, py: 10, rotAmp: 0.04, bobY: 0.7, speed: 2.8, phase: 0.2,
-        grid: [
-          ".....oo.......",
-          "....oyao..oo..",
-          "..oooyao.oyao.",
-          ".oyaoaao.oaao.",
-          ".oaaaoaaooaao.",
-          ".oooooooooooo."
-        ]
-      },
-      limbs: {
-        x: 8, y: 20, px: 9, py: 0, rotAmp: 0.02, bobY: 0.1, speed: 2.8, phase: 0,
-        grid: [
-          ".oooo....oooo.",
-          "ohmmmo..ohmmmo",
-          "omdddo..omdddo",
-          "oooooo..oooooo"
-        ]
-      },
-      body: {
-        x: 8, y: 12, px: 9, py: 8, rotAmp: 0.02, bobY: 0.6, speed: 2.8, phase: 0,
-        grid: [
-          "....oooooooo....",
-          "..oohhhhhmmmoo..",
-          ".ohhmmmmmmmmmmo.",
-          "ohmmmaammmmmmddo",
-          "ommmayyammddmddo",
-          "ommmmaammddddddo",
-          "odmmmmmmmddddddo",
-          ".oddddddddddddo.",
-          "..oooooooooooo.."
-        ]
-      },
-      head: {
-        x: 3, y: 13, px: 9, py: 6, rotAmp: 0.05, bobY: 0.8, speed: 2.8, phase: 0.5,
-        grid: [
-          "..oooooo..",
-          ".ohhhmmmo.",
-          "ohmmmmmmmo",
-          "ohmemmmdmo",
-          "ommmmmmdmo",
-          "oommmmddo.",
-          ".ooooooo.."
-        ]
-      }
+    buildParts() {
+      const rock = makeRamp("#8f7c6b", "#211813", "#d4c4b4");
+      const slate = makeRamp("#594b40", "#1a130f", "#9e8e80");
+      const amber = makeRamp("#f59e0b", "#6b3105", "#fef08a");
+      const parts = {};
+
+      // Glowing faceted amber dorsal spires
+      let p = new Pixel32(34, 20);
+      p.fillShadedEllipse(17, 10, 13, 7, amber, { alpha: 80, mode: 2 });
+      p.fillShadedPoly([[8, 17], [12, 4], [17, 17]], amber);
+      p.fillShadedPoly([[14, 17], [20, 1], [25, 17]], amber);
+      p.fillShadedPoly([[21, 17], [28, 6], [31, 17]], amber);
+      p.applySelOut();
+      parts.wings = { p, x: 16, y: 8, px: 17, py: 16, rotAmp: 0.04, bobY: 1.0, speed: 2.8, phase: 0.2 };
+
+      // Heavy basalt tortoise legs
+      p = new Pixel32(34, 16);
+      p.fillShadedRect(4, 2, 9, 12, slate);
+      p.fillShadedRect(21, 2, 9, 12, slate);
+      p.applySelOut();
+      parts.limbs = { p, x: 15, y: 41, px: 17, py: 2, rotAmp: 0.02, bobY: 0.1, speed: 2.8, phase: 0 };
+
+      // Armored faceted polyhedral rock shell
+      p = new Pixel32(38, 26);
+      p.fillShadedEllipse(19, 14, 16.5, 11, rock, {
+        rimRgb: [253, 224, 71],
+        stripe: (x, y) => ((x + y) % 11 === 0 || (x - y + 40) % 13 === 0) ? slate : null
+      });
+      p.fillShadedPoly([[14, 12], [19, 8], [24, 12], [19, 16]], amber); // center amber core gem
+      p.applySelOut();
+      parts.body = { p, x: 14, y: 21, px: 19, py: 14, rotAmp: 0.02, bobY: 0.9, speed: 2.8, phase: 0 };
+
+      // Sturdy stone tortoise head
+      p = new Pixel32(24, 20);
+      p.fillShadedEllipse(12, 11, 9.5, 7.5, rock);
+      p.fillShadedPoly([[14, 5], [18, 1], [20, 7]], amber); // horn crystal
+      p.drawEye(6, 8, "#f59e0b", "sm", true);
+      p.applySelOut();
+      parts.head = { p, x: 4, y: 24, px: 18, py: 11, rotAmp: 0.05, bobY: 1.1, speed: 2.8, phase: 0.5 };
+      return parts;
     }
   },
 
-  // 6. FROSTOWL (Ice, Uncommon)
   {
-    id: "frostowl",
-    num: 6,
-    name: "Frostowl",
-    type: "Ice",
-    baseHp: 58,
-    baseAtk: 17,
-    rarity: "Uncommon",
+    id: "frostowl", num: 6, name: "Frostowl", type: "Ice",
+    baseHp: 58, baseAtk: 17, rarity: "Uncommon",
     description: "A silent crystalline owl that glides through chilly updrafts solving linear patterns.",
-    palette: {
-      o: "#13293d", // frost indigo outline
-      d: "#3b82b6", // glacier blue shadow
-      m: "#7dd3fc", // icy sky mid
-      h: "#e0f7ff", // snow white highlight
-      c: "#22d3ee", // crystal cyan accent
-      y: "#fbbf24", // golden beak/eyes
-      e: "#0f172a"
-    },
-    parts: {
-      tail: {
-        x: 20, y: 20, px: 2, py: 3, rotAmp: 0.14, bobY: 0.7, speed: 4.5, phase: 0.6,
-        grid: [
-          ".oooo...",
-          "ohmmcco.",
-          "ommdccoo",
-          ".oodddoo",
-          "...oooo."
-        ]
-      },
-      wings: {
-        x: 13, y: 11, px: 2, py: 6, rotAmp: 0.28, bobY: 1.4, speed: 5.2, phase: 0.1,
-        grid: [
-          ".....ooooo....",
-          "...oohhhccoo..",
-          "..ohhhmmmccco.",
-          ".ohhhmmmmddco.",
-          "oommmmddddcco.",
-          ".oommmddddoo..",
-          "..ooddddooo...",
-          "....oooo......"
-        ]
-      },
-      limbs: {
-        x: 10, y: 21, px: 6, py: 0, rotAmp: 0.05, bobY: 1.2, speed: 5.2, phase: 0.4,
-        grid: [
-          ".ooo..ooo.",
-          "oyyyooyyyo",
-          ".ooo..ooo."
-        ]
-      },
-      body: {
-        x: 9, y: 14, px: 7, py: 6, rotAmp: 0.03, bobY: 1.5, speed: 5.2, phase: 0,
-        grid: [
-          "..oooooooo..",
-          ".ohhhhhhmmo.",
-          "ohhhmmmmmddo",
-          "ohhhmmmmmddo",
-          "ohhhmmmmdddo",
-          ".ohmmmmmddo.",
-          "..oddddddo..",
-          "...oooooo..."
-        ]
-      },
-      head: {
-        x: 6, y: 5, px: 7, py: 9, rotAmp: 0.06, bobY: 1.6, speed: 5.2, phase: 0.3,
-        grid: [
-          ".oo......oo.",
-          "occo....occo",
-          "ocmmo..ommco",
-          ".omhhooohmo.",
-          "oohhhhhhhmmo",
-          "ohhyehhhemmo",
-          "ohhhyyhhmdmo",
-          ".ohhhhhmddo.",
-          "..oooooooo.."
-        ]
-      }
+    buildParts() {
+      const snow = makeRamp("#d8f3ff", "#152b42", "#ffffff");
+      const ice = makeRamp("#5bc8f8", "#12314d", "#d4f7ff");
+      const prism = makeRamp("#22d3ee", "#0d3f52", "#ecfeff");
+      const gold = makeRamp("#f59e0b", "#6e3305", "#fef08a");
+      const parts = {};
+
+      // Crystal tail feathers
+      let p = new Pixel32(20, 16);
+      p.fillShadedPoly([[2, 4], [18, 2], [14, 11], [2, 12]], ice);
+      p.fillShadedPoly([[4, 8], [18, 9], [12, 15], [3, 13]], prism);
+      p.applySelOut();
+      parts.tail = { p, x: 38, y: 36, px: 3, py: 7, rotAmp: 0.14, bobY: 1.2, speed: 4.5, phase: 0.6 };
+
+      // Sweeping scalloped ice-crystal wings
+      p = new Pixel32(32, 26);
+      p.fillShadedEllipse(16, 13, 13, 10, prism, { alpha: 70, mode: 2 });
+      p.fillShadedPoly([[3, 11], [28, 2], [30, 11], [22, 18], [5, 19]], ice);
+      p.fillShadedPoly([[6, 13], [27, 10], [23, 21], [8, 22]], prism);
+      p.applySelOut();
+      parts.wings = { p, x: 25, y: 18, px: 4, py: 12, rotAmp: 0.25, bobY: 2.0, speed: 5.2, phase: 0.1 };
+
+      // Golden owl talons
+      p = new Pixel32(24, 12);
+      p.fillShadedEllipse(6, 6, 4, 3, gold);
+      p.fillShadedEllipse(17, 6, 4, 3, gold);
+      p.applySelOut();
+      parts.limbs = { p, x: 18, y: 44, px: 12, py: 2, rotAmp: 0.05, bobY: 1.8, speed: 5.2, phase: 0.4 };
+
+      // Plump snowy-crystal owl body
+      p = new Pixel32(28, 24);
+      p.fillShadedEllipse(14, 12, 11.5, 10.5, snow, { rimRgb: [103, 232, 249] });
+      p.fillShadedEllipse(14, 14, 7.5, 7, ice);
+      p.applySelOut();
+      parts.body = { p, x: 16, y: 24, px: 14, py: 12, rotAmp: 0.03, bobY: 2.1, speed: 5.2, phase: 0 };
+
+      // Diamond-crested owl head with glowing golden eyes & beak
+      p = new Pixel32(28, 26);
+      p.fillShadedPoly([[7, 10], [2, 1], [11, 6]], prism);
+      p.fillShadedPoly([[21, 10], [26, 1], [17, 6]], prism);
+      p.fillShadedEllipse(14, 15, 11, 9.5, snow, { rimRgb: [103, 232, 249] });
+      p.drawEye(7, 12, "#f59e0b", "sm", true);
+      p.drawEye(16, 12, "#f59e0b", "sm", true);
+      p.fillShadedPoly([[12, 16], [15, 16], [13, 20]], gold); // sharp golden beak
+      p.applySelOut();
+      parts.head = { p, x: 12, y: 6, px: 14, py: 19, rotAmp: 0.06, bobY: 2.2, speed: 5.2, phase: 0.3 };
+      return parts;
     }
   },
 
-  // 7. IGNIDRAKE (Fire, Rare)
   {
-    id: "ignidrake",
-    num: 7,
-    name: "Ignidrake",
-    type: "Fire",
-    baseHp: 68,
-    baseAtk: 22,
-    rarity: "Rare",
+    id: "ignidrake", num: 7, name: "Ignidrake", type: "Fire",
+    baseHp: 68, baseAtk: 22, rarity: "Rare",
     description: "A winged magma drake whose furnace scales blaze hotter with every consecutive streak.",
-    palette: {
-      o: "#240a10", // volcanic outline
-      d: "#8c1d18", // deep crimson
-      m: "#dc2626", // bright dragon red
-      h: "#fb923c", // lava orange
-      y: "#fef08a", // molten gold
-      s: "#475569", // obsidian horn/claw
-      e: "#111827"
-    },
-    parts: {
-      tail: {
-        x: 21, y: 12, px: 1, py: 10, rotAmp: 0.24, bobY: 0.5, speed: 4.6, phase: 0.9,
-        grid: [
-          ".......ooo..",
-          "......oyyyo.",
-          ".....oyhhyo.",
-          "....oommhyo.",
-          "...ommmddo..",
-          "..ommmddo...",
-          ".ommmddo....",
-          ".oodddo.....",
-          "..oooo......"
-        ]
-      },
-      wings: {
-        x: 14, y: 3, px: 2, py: 12, rotAmp: 0.25, bobY: 1.1, speed: 4.6, phase: 0.2,
-        grid: [
-          ".......oooo...",
-          ".....oosssso..",
-          "....osshhhmmo.",
-          "...oshhmmmmmdo",
-          "..oshhmmmmmmmo",
-          ".oshhmmhmmmddo",
-          "oshmmhhhmmddo.",
-          ".oommhhmmddo..",
-          "..oodddddoo...",
-          "....ooooo....."
-        ]
-      },
-      limbs: {
-        x: 8, y: 21, px: 8, py: 0, rotAmp: 0.04, bobY: 0.2, speed: 3.8, phase: 0,
-        grid: [
-          ".oooo....oooo.",
-          "ommmmo..ommmmo",
-          "osssso..osssso",
-          ".oooo....oooo."
-        ]
-      },
-      body: {
-        x: 9, y: 14, px: 8, py: 6, rotAmp: 0.04, bobY: 0.9, speed: 3.8, phase: 0,
-        grid: [
-          "...ooooooo....",
-          "..ohyyhmmmo...",
-          ".ohyyymmmmddo.",
-          ".oyyyymmmmddo.",
-          ".ohyyymmmdddo.",
-          "..ohmmmmmdddo.",
-          "..odmmmmmddo..",
-          "...oddddddo...",
-          "....oooooo...."
-        ]
-      },
-      head: {
-        x: 3, y: 5, px: 10, py: 10, rotAmp: 0.08, bobY: 1.1, speed: 3.8, phase: 0.4,
-        grid: [
-          "........oo.oo.",
-          ".......ossooso",
-          "...ooooomssmo.",
-          "..ohhhmmmmmmmo",
-          ".ohhmmmmmmmmmo",
-          "ohmmeymmmmmdmo",
-          "ommmmmmmmmmdmo",
-          "oommhhmmmmddo.",
-          ".ooyyymmmddo..",
-          "..ooooooooo..."
-        ]
-      }
+    buildParts() {
+      const crimson = makeRamp("#dc2626", "#29090d", "#ff846b");
+      const molten = makeRamp("#fbbf24", "#7c2d12", "#fef9c3");
+      const obsidian = makeRamp("#475569", "#0f172a", "#94a3b8");
+      const flame = makeRamp("#f97316", "#7c1d0e", "#fef08a");
+      const parts = {};
+
+      // Roaring furnace drake tail
+      let p = new Pixel32(30, 26);
+      p.fillShadedEllipse(22, 7, 8, 8, flame, { alpha: 95, mode: 2 });
+      p.fillShadedCapsule(3, 20, 20, 10, 4.5, 3.0, crimson);
+      p.fillShadedPoly([[16, 11], [23, 1], [28, 10], [21, 16]], flame);
+      p.fillShadedPoly([[19, 10], [23, 4], [25, 10]], molten);
+      p.applySelOut();
+      parts.tail = { p, x: 38, y: 20, px: 3, py: 20, rotAmp: 0.22, bobY: 0.9, speed: 4.6, phase: 0.9 };
+
+      // Ribbed obsidian-and-lava dragon wings
+      p = new Pixel32(34, 30);
+      p.fillShadedPoly([[3, 22], [14, 3], [32, 6], [28, 19], [16, 25]], crimson);
+      p.fillShadedPoly([[8, 20], [18, 8], [28, 11], [22, 20]], flame);
+      p.fillShadedCapsule(3, 22, 15, 3, 2.2, 1.8, obsidian);
+      p.fillShadedCapsule(15, 3, 31, 6, 1.8, 1.4, obsidian);
+      p.applySelOut();
+      parts.wings = { p, x: 25, y: 4, px: 4, py: 22, rotAmp: 0.24, bobY: 1.6, speed: 4.6, phase: 0.2 };
+
+      // Armored dragon claws
+      p = new Pixel32(30, 18);
+      p.fillShadedCapsule(7, 2, 6, 12, 4, 3.5, crimson);
+      p.fillShadedEllipse(5, 14, 4.5, 2.5, obsidian);
+      p.fillShadedCapsule(22, 2, 23, 12, 4, 3.5, crimson);
+      p.fillShadedEllipse(22, 14, 4.5, 2.5, obsidian);
+      p.applySelOut();
+      parts.limbs = { p, x: 16, y: 40, px: 15, py: 2, rotAmp: 0.04, bobY: 0.3, speed: 3.8, phase: 0 };
+
+      // Molten-bellied dragon torso
+      p = new Pixel32(32, 26);
+      p.fillShadedEllipse(16, 13, 12.5, 10, crimson, { rimRgb: [251, 191, 36] });
+      p.fillShadedEllipse(10, 14, 7.2, 8.2, molten);
+      p.applySelOut();
+      parts.body = { p, x: 16, y: 24, px: 16, py: 13, rotAmp: 0.04, bobY: 1.4, speed: 3.8, phase: 0 };
+
+      // Fierce horned dragon head
+      p = new Pixel32(34, 28);
+      p.fillShadedPoly([[18, 9], [28, 1], [24, 12]], obsidian);
+      p.fillShadedPoly([[22, 11], [32, 5], [27, 15]], obsidian);
+      p.fillShadedEllipse(17, 16, 10.5, 8.5, crimson);
+      p.fillShadedEllipse(8, 18, 7, 5, crimson);
+      p.fillShadedEllipse(9, 21, 5.5, 2.6, molten);
+      p.drawEye(11, 12, "#facc15", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 5, y: 8, px: 20, py: 20, rotAmp: 0.08, bobY: 1.6, speed: 3.8, phase: 0.4 };
+      return parts;
     }
   },
 
-  // 8. TIDEFIN (Water, Uncommon)
   {
-    id: "tidefin",
-    num: 8,
-    name: "Tidefin",
-    type: "Water",
-    baseHp: 64,
-    baseAtk: 19,
-    rarity: "Uncommon",
+    id: "tidefin", num: 8, name: "Tidefin", type: "Water",
+    baseHp: 64, baseAtk: 19, rarity: "Uncommon",
     description: "An armored reef leviathan whose luminous pearl crest detects currents in Inverse Cave.",
-    palette: {
-      o: "#0a1d37", // abyss outline
-      d: "#1e40af", // cobalt shadow
-      m: "#2563eb", // royal ocean blue
-      h: "#60a5fa", // azure highlight
-      c: "#5eead4", // bioluminescent teal fin
-      w: "#f0fdfa", // glowing pearl
-      e: "#0f172a"
-    },
-    parts: {
-      tail: {
-        x: 20, y: 11, px: 1, py: 9, rotAmp: 0.25, bobY: 0.8, speed: 4.5, phase: 0.7,
-        grid: [
-          "......oooo..",
-          ".....occcco.",
-          "....occhcco.",
-          "...oommmcco.",
-          "..ommmmddo..",
-          ".ommmmddo...",
-          "oommmdddo...",
-          ".oodddcco...",
-          "...ooccco...",
-          ".....ooo...."
-        ]
-      },
-      wings: {
-        // shimmering dorsal fin fan
-        x: 11, y: 8, px: 5, py: 8, rotAmp: 0.14, bobY: 1.1, speed: 4.5, phase: 0.3,
-        grid: [
-          "....oooo....",
-          "..ooccccoo..",
-          ".occcwwccco.",
-          "occcmmmmccco",
-          ".ooommmmdoo.",
-          "...oooooo..."
-        ]
-      },
-      limbs: {
-        x: 9, y: 21, px: 7, py: 0, rotAmp: 0.08, bobY: 0.8, speed: 4.5, phase: 0.5,
-        grid: [
-          ".oooo...oooo.",
-          "occcco.occcco",
-          ".oooo...oooo."
-        ]
-      },
-      body: {
-        x: 8, y: 15, px: 8, py: 5, rotAmp: 0.04, bobY: 1.1, speed: 4.5, phase: 0,
-        grid: [
-          "..ooooooooo...",
-          ".ohhmmmmmmmo..",
-          "ohwwwwwmmmmddo",
-          "owwwwwwmmmmddo",
-          ".owwwwwmmmdddo",
-          "..odmmmmddddo.",
-          "...ooooooooo.."
-        ]
-      },
-      head: {
-        x: 4, y: 7, px: 8, py: 8, rotAmp: 0.07, bobY: 1.3, speed: 4.5, phase: 0.3,
-        grid: [
-          "....oo.oo.....",
-          "...ocwooco....",
-          "..ohhhmmmmo...",
-          ".ohhhmmmmmmo..",
-          "ohmemmmmmmdmo.",
-          "ohcmmmmmmmdmo.",
-          "oommwwwwmdddo.",
-          ".ooooooooooo.."
-        ]
-      }
+    buildParts() {
+      const royal = makeRamp("#2563eb", "#0b1a3d", "#7dd3fc");
+      const teal = makeRamp("#2dd4bf", "#0d4a4c", "#ccfbf1");
+      const pearl = makeRamp("#f0fdfa", "#2b6cb0", "#ffffff");
+      const parts = {};
+
+      // Forked bioluminescent hydro-fluke tail
+      let p = new Pixel32(30, 26);
+      p.fillShadedEllipse(18, 12, 10, 10, teal, { alpha: 80, mode: 2 });
+      p.fillShadedCapsule(3, 19, 17, 12, 4.8, 3.6, royal);
+      p.fillShadedPoly([[14, 11], [26, 2], [23, 13]], teal);
+      p.fillShadedPoly([[14, 13], [27, 21], [19, 23]], teal);
+      p.applySelOut();
+      parts.tail = { p, x: 37, y: 19, px: 3, py: 18, rotAmp: 0.24, bobY: 1.2, speed: 4.5, phase: 0.7 };
+
+      // Translucent shimmering dorsal fin fan
+      p = new Pixel32(28, 18);
+      p.fillShadedPoly([[3, 15], [9, 3], [16, 14]], teal, { alpha: 235 });
+      p.fillShadedPoly([[11, 15], [19, 2], [25, 15]], teal, { alpha: 235 });
+      p.fillShadedEllipse(15, 9, 3.2, 3.2, pearl);
+      p.applySelOut();
+      parts.wings = { p, x: 20, y: 14, px: 14, py: 14, rotAmp: 0.14, bobY: 1.7, speed: 4.5, phase: 0.3 };
+
+      // Fin flippers
+      p = new Pixel32(28, 14);
+      p.fillShadedPoly([[3, 3], [11, 3], [6, 11]], teal);
+      p.fillShadedPoly([[17, 3], [25, 3], [20, 11]], teal);
+      p.applySelOut();
+      parts.limbs = { p, x: 17, y: 42, px: 14, py: 2, rotAmp: 0.08, bobY: 1.0, speed: 4.5, phase: 0.5 };
+
+      // Sinuous armored reef body
+      p = new Pixel32(34, 22);
+      p.fillShadedEllipse(17, 11, 14, 8.8, royal, { rimRgb: [94, 234, 212] });
+      p.fillShadedEllipse(13, 13, 9.5, 5.8, pearl);
+      p.applySelOut();
+      parts.body = { p, x: 15, y: 27, px: 17, py: 11, rotAmp: 0.04, bobY: 1.6, speed: 4.5, phase: 0 };
+
+      // Pearl-crowned sea-serpent head
+      p = new Pixel32(30, 26);
+      p.fillShadedPoly([[12, 9], [16, 1], [21, 9]], teal);
+      p.fillShadedEllipse(16, 7, 3.2, 3.2, pearl);
+      p.fillShadedEllipse(15, 16, 11, 8.2, royal, { rimRgb: [94, 234, 212] });
+      p.fillShadedEllipse(11, 19, 6.5, 3.8, pearl);
+      p.drawEye(9, 13, "#2dd4bf", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 7, y: 11, px: 17, py: 19, rotAmp: 0.07, bobY: 1.8, speed: 4.5, phase: 0.3 };
+      return parts;
     }
   },
 
-  // 9. THORNSTAG (Nature, Rare / Boss 1 Ace)
   {
-    id: "thornstag",
-    num: 9,
-    name: "Thornstag",
-    type: "Nature",
-    baseHp: 74,
-    baseAtk: 21,
-    rarity: "Rare",
+    id: "thornstag", num: 9, name: "Thornstag", type: "Nature",
+    baseHp: 74, baseAtk: 21, rarity: "Rare",
     description: "A noble forest guardian whose balanced antlers bloom whenever variables are solved.",
-    palette: {
-      o: "#122618", // deep bark outline
-      d: "#166534", // pine green shadow
-      m: "#22c55e", // emerald coat
-      h: "#86efac", // spring highlight
-      b: "#92400e", // antler wood
-      p: "#f472b6", // blossom petals
-      y: "#fef08a", // sunlit gold
-      e: "#111827"
-    },
-    parts: {
-      tail: {
-        x: 22, y: 15, px: 1, py: 4, rotAmp: 0.2, bobY: 0.5, speed: 4.0, phase: 0.8,
-        grid: [
-          "..oooo..",
-          ".opppho.",
-          "ommpphho",
-          ".oomddo.",
-          "..oooo.."
-        ]
-      },
-      wings: {
-        // branching tree-antler crown!
-        x: 4, y: 0, px: 7, py: 9, rotAmp: 0.08, bobY: 1.1, speed: 3.4, phase: 0.4,
-        grid: [
-          ".oo...oo...oo.",
-          "opyo.obbo.oypo",
-          ".obo.obbo.obo.",
-          "..oboobboobo..",
-          "...obbbbbbo...",
-          "....obbbbo....",
-          ".....oooo....."
-        ]
-      },
-      limbs: {
-        x: 8, y: 20, px: 8, py: 0, rotAmp: 0.03, bobY: 0.2, speed: 3.4, phase: 0,
-        grid: [
-          "..ooo....ooo..",
-          ".ommdo..ommdo.",
-          ".ommdo..ommdo.",
-          ".obbbo..obbbo.",
-          ".oooo....oooo."
-        ]
-      },
-      body: {
-        x: 8, y: 14, px: 8, py: 6, rotAmp: 0.03, bobY: 0.9, speed: 3.4, phase: 0,
-        grid: [
-          "..ooooooooo...",
-          ".ohhhmmmmmmo..",
-          "ohyyhmmmmmmddo",
-          "ohyyhmmmmmmddo",
-          ".ohmmmmmmmdddo",
-          "..ommmmmmdddo.",
-          "..odddddddddo.",
-          "...ooooooooo.."
-        ]
-      },
-      head: {
-        x: 4, y: 6, px: 8, py: 8, rotAmp: 0.06, bobY: 1.1, speed: 3.4, phase: 0.4,
-        grid: [
-          "...ooooooo....",
-          "..ohhhmmmmo...",
-          ".ohhhmmmmmmo..",
-          "ohmemmmmmmdmo.",
-          "ohhmmmmmmmdmo.",
-          "oommhhmmmdddo.",
-          ".ooyyymmmddo..",
-          "..ooooooooo..."
-        ]
-      }
+    buildParts() {
+      const emerald = makeRamp("#22c55e", "#102818", "#9ef7b8");
+      const wood = makeRamp("#92400e", "#2b1305", "#d97706");
+      const petal = makeRamp("#f472b6", "#6b1544", "#fbcfe8");
+      const gold = makeRamp("#fef08a", "#854d0e", "#ffffff");
+      const parts = {};
+
+      // Flowing blossom ribbon tail
+      let p = new Pixel32(22, 18);
+      p.fillShadedEllipse(11, 9, 8, 5.5, emerald);
+      p.fillShadedEllipse(14, 7, 4.2, 4.2, petal);
+      p.applySelOut();
+      parts.tail = { p, x: 42, y: 26, px: 2, py: 9, rotAmp: 0.2, bobY: 0.8, speed: 4.0, phase: 0.8 };
+
+      // Majestic branching flowering antler crown!
+      p = new Pixel32(36, 24);
+      p.fillShadedCapsule(18, 21, 10, 8, 2.2, 1.5, wood);
+      p.fillShadedCapsule(12, 12, 4, 5, 1.6, 1.2, wood);
+      p.fillShadedCapsule(18, 21, 26, 8, 2.2, 1.5, wood);
+      p.fillShadedCapsule(24, 12, 32, 5, 1.6, 1.2, wood);
+      p.fillShadedEllipse(5, 5, 3.6, 3.6, petal);
+      p.fillShadedEllipse(12, 4, 3.2, 3.2, gold);
+      p.fillShadedEllipse(31, 5, 3.6, 3.6, petal);
+      p.fillShadedEllipse(24, 4, 3.2, 3.2, gold);
+      p.applySelOut();
+      parts.wings = { p, x: 4, y: 0, px: 18, py: 21, rotAmp: 0.08, bobY: 1.6, speed: 3.4, phase: 0.4 };
+
+      // Slender poised woodland legs & hooves
+      p = new Pixel32(32, 20);
+      p.fillShadedCapsule(7, 2, 7, 14, 3.2, 2.6, emerald);
+      p.fillShadedRect(5, 14, 5, 4, wood);
+      p.fillShadedCapsule(24, 2, 24, 14, 3.2, 2.6, emerald);
+      p.fillShadedRect(22, 14, 5, 4, wood);
+      p.applySelOut();
+      parts.limbs = { p, x: 15, y: 38, px: 16, py: 2, rotAmp: 0.03, bobY: 0.3, speed: 3.4, phase: 0 };
+
+      // Noble emerald stag torso with golden petal mane
+      p = new Pixel32(34, 24);
+      p.fillShadedEllipse(18, 12, 13.5, 9.2, emerald, { rimRgb: [158, 247, 184] });
+      p.fillShadedEllipse(10, 11, 7.5, 7.8, gold);
+      p.applySelOut();
+      parts.body = { p, x: 15, y: 24, px: 17, py: 12, rotAmp: 0.03, bobY: 1.4, speed: 3.4, phase: 0 };
+
+      // Regal deer head
+      p = new Pixel32(28, 24);
+      p.fillShadedEllipse(15, 13, 10, 8.2, emerald);
+      p.fillShadedEllipse(7, 16, 6, 4.2, emerald);
+      p.fillShadedEllipse(10, 19, 5, 2.8, gold);
+      p.drawEye(10, 10, "#eab308", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 7, y: 12, px: 17, py: 18, rotAmp: 0.06, bobY: 1.6, speed: 3.4, phase: 0.4 };
+      return parts;
     }
   },
 
-  // 10. SPARKEEL (Electric, Rare / Boss 2 Ace)
   {
-    id: "sparkeel",
-    num: 10,
-    name: "Sparkeel",
-    type: "Electric",
-    baseHp: 70,
-    baseAtk: 23,
-    rarity: "Rare",
+    id: "sparkeel", num: 10, name: "Sparkeel", type: "Electric",
+    baseHp: 70, baseAtk: 23, rarity: "Rare",
     description: "A hovering plasma serpent ringed by twin static halos that multiply and divide voltage.",
-    palette: {
-      o: "#0e1538", // midnight indigo outline
-      d: "#1d4ed8", // electric royal shadow
-      m: "#3b82f6", // plasma blue
-      h: "#93c5fd", // bright ion highlight
-      y: "#fde047", // lightning yellow
-      c: "#67e8f9", // electric cyan arc
-      e: "#0f172a"
-    },
-    parts: {
-      tail: {
-        x: 19, y: 12, px: 2, py: 8, rotAmp: 0.28, bobY: 1.0, speed: 6.2, phase: 0.9,
-        grid: [
-          "......oo..oo.",
-          ".....oyyooyyo",
-          "....ooyyccyyo",
-          "...ommmddyyo.",
-          "..ommmdddoo..",
-          ".ommmdddo....",
-          "oommdddo.....",
-          ".oooooo......"
-        ]
-      },
-      wings: {
-        // orbiting crackling halo ring
-        x: 10, y: 5, px: 7, py: 8, rotAmp: 0.16, bobY: 1.8, speed: 6.5, phase: 0.2,
-        grid: [
-          "....oooooo....",
-          "..ooyyccyyoo..",
-          ".oyyoo..ooyyo.",
-          "oyyo......oyyo",
-          "occo......occo",
-          ".ooyoo..ooyoo.",
-          "...oooooooo..."
-        ]
-      },
-      body: {
-        x: 8, y: 13, px: 8, py: 6, rotAmp: 0.06, bobY: 1.5, speed: 5.0, phase: 0,
-        grid: [
-          "...oooooooo...",
-          "..ohhmmmmhmo..",
-          ".ohhymmmmmddo.",
-          "ohyyymmmmmdddo",
-          ".ohymmmmmddddo",
-          "..ommmmmddddo.",
-          "...odddddddo..",
-          "....ooooooo..."
-        ]
-      },
-      head: {
-        x: 4, y: 6, px: 9, py: 8, rotAmp: 0.08, bobY: 1.7, speed: 5.0, phase: 0.4,
-        grid: [
-          "..oo......oo..",
-          ".oyyo....oyyo.",
-          "..ommooommmo..",
-          ".ohhhmmmmmhmo.",
-          "ohhyemmmmmdmo.",
-          "ohhmmmmmmmdmo.",
-          "oommcyyymdddo.",
-          ".ooooooooooo.."
-        ]
+    buildParts() {
+      const plasma = makeRamp("#3b82f6", "#0e163b", "#93c5fd");
+      const volt = makeRamp("#facc15", "#713f12", "#fef9c3");
+      const cyan = makeRamp("#22d3ee", "#0c4a6e", "#ecfeff");
+      const parts = {};
+
+      // Twin-forked taser tail
+      let p = new Pixel32(30, 26);
+      p.fillShadedEllipse(19, 10, 9, 9, cyan, { alpha: 90, mode: 2 });
+      p.fillShadedCapsule(3, 19, 18, 12, 4.5, 3.2, plasma);
+      p.fillShadedPoly([[16, 11], [27, 2], [22, 12]], volt);
+      p.fillShadedPoly([[16, 13], [28, 19], [20, 17]], cyan);
+      p.applySelOut();
+      parts.tail = { p, x: 37, y: 20, px: 3, py: 18, rotAmp: 0.26, bobY: 1.6, speed: 6.2, phase: 0.9 };
+
+      // Orbiting plasma halo ring!
+      p = new Pixel32(34, 24);
+      p.fillShadedEllipse(17, 12, 15, 9, cyan, { alpha: 75, mode: 2 });
+      for (let a = 0; a < 36; a++) {
+        const ang = (Math.PI * 2 * a) / 36;
+        const rx = 17 + Math.cos(ang) * 12;
+        const ry = 12 + Math.sin(ang) * 7.5;
+        p.fillShadedEllipse(rx, ry, 2.2, 2.2, a % 2 === 0 ? volt : cyan);
       }
+      p.applySelOut();
+      parts.wings = { p, x: 16, y: 12, px: 17, py: 12, rotAmp: 0.16, bobY: 2.5, speed: 6.4, phase: 0.2 };
+
+      // Hovering coiled plasma torso
+      p = new Pixel32(32, 26);
+      p.fillShadedEllipse(16, 13, 12.5, 10, plasma, {
+        rimRgb: [103, 232, 249],
+        stripe: (x, y) => Math.abs((x - 16) + (y - 13) * 0.5) < 2.2 ? volt : null
+      });
+      p.applySelOut();
+      parts.body = { p, x: 15, y: 24, px: 16, py: 13, rotAmp: 0.06, bobY: 2.2, speed: 5.0, phase: 0 };
+
+      // Sleek horned storm-serpent head
+      p = new Pixel32(30, 26);
+      p.fillShadedPoly([[10, 9], [6, 1], [15, 7]], volt);
+      p.fillShadedPoly([[20, 9], [25, 1], [23, 10]], volt);
+      p.fillShadedEllipse(15, 15, 11, 8.5, plasma, { rimRgb: [250, 204, 21] });
+      p.fillShadedEllipse(12, 19, 6.5, 3.2, cyan);
+      p.drawEye(8, 12, "#facc15", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 7, y: 11, px: 17, py: 19, rotAmp: 0.08, bobY: 2.4, speed: 5.0, phase: 0.4 };
+      return parts;
     }
   },
 
-  // 11. TERRADON (Earth, Rare / Boss 3 Ace)
   {
-    id: "terradon",
-    num: 11,
-    name: "Terradon",
-    type: "Earth",
-    baseHp: 84,
-    baseAtk: 22,
-    rarity: "Rare",
+    id: "terradon", num: 11, name: "Terradon", type: "Earth",
+    baseHp: 84, baseAtk: 22, rarity: "Rare",
     description: "An ancient amethyst-armored colossus whose floating stone shields never repeat a pattern.",
-    palette: {
-      o: "#1a1423", // obsidian outline
-      d: "#4c3f59", // slate violet shadow
-      m: "#7c6d8a", // granite mid
-      h: "#c4b5d1", // quartz highlight
-      p: "#a855f7", // radiant amethyst
-      g: "#f0abfc", // crystal gleam
-      w: "#f8fafc", // ivory tusk
-      e: "#111827"
-    },
-    parts: {
-      wings: {
-        // levitating amethyst monolith plates
-        x: 11, y: 4, px: 7, py: 9, rotAmp: 0.09, bobY: 1.6, speed: 3.2, phase: 0.3,
-        grid: [
-          "..ooo....ooo..",
-          ".ogppo..ogppo.",
-          ".opppo..opppo.",
-          ".ommdo..ommdo.",
-          "..ooo....ooo.."
-        ]
-      },
-      limbs: {
-        x: 7, y: 20, px: 9, py: 0, rotAmp: 0.02, bobY: 0.1, speed: 2.6, phase: 0,
-        grid: [
-          ".ooooo..ooooo.",
-          "ohmmmmoohmmmmo",
-          "omddddoomddddo",
-          "owwdddoowwdddo",
-          ".ooooo..ooooo."
-        ]
-      },
-      body: {
-        x: 7, y: 12, px: 10, py: 7, rotAmp: 0.02, bobY: 0.7, speed: 2.6, phase: 0,
-        grid: [
-          "...oooooooooo...",
-          ".oohhhppphhhmoo.",
-          "ohhhppgggppmmmdo",
-          "ohmmmmpppmmmmddo",
-          "ommmmmmmmmmmmddo",
-          "ommmppmmmmmmdddo",
-          "odmmmmmmmmmddddo",
-          ".oddddddddddddo.",
-          "..oooooooooooo.."
-        ]
-      },
-      head: {
-        x: 2, y: 9, px: 9, py: 8, rotAmp: 0.05, bobY: 0.8, speed: 2.6, phase: 0.4,
-        grid: [
-          "...ooooooo....",
-          "..ohhppphmo...",
-          ".ohhhmmmmmmo..",
-          "ohhmegmmmmdmo.",
-          "ohmmmmmmmmdmo.",
-          "owwommmmmdddo.",
-          "owwoommmmddo..",
-          ".ooo.oooooo..."
-        ]
-      }
+    buildParts() {
+      const granite = makeRamp("#7c6f8c", "#1b1426", "#cbc0d9");
+      const amethyst = makeRamp("#a855f7", "#3b0764", "#f5d0fe");
+      const ivory = makeRamp("#f8fafc", "#475569", "#ffffff");
+      const parts = {};
+
+      // Hovering amethyst monolith shoulder shields!
+      let p = new Pixel32(36, 18);
+      p.fillShadedEllipse(8, 9, 7, 7, amethyst, { alpha: 80, mode: 2 });
+      p.fillShadedEllipse(28, 9, 7, 7, amethyst, { alpha: 80, mode: 2 });
+      p.fillShadedPoly([[4, 15], [8, 2], [13, 15]], amethyst);
+      p.fillShadedPoly([[23, 15], [28, 2], [32, 15]], amethyst);
+      p.applySelOut();
+      parts.wings = { p, x: 16, y: 6, px: 18, py: 14, rotAmp: 0.08, bobY: 2.2, speed: 3.2, phase: 0.3 };
+
+      // Titanic seismic stone legs
+      p = new Pixel32(36, 20);
+      p.fillShadedRect(3, 2, 11, 15, granite);
+      p.fillShadedRect(4, 13, 4, 4, ivory);
+      p.fillShadedRect(22, 2, 11, 15, granite);
+      p.fillShadedRect(23, 13, 4, 4, ivory);
+      p.applySelOut();
+      parts.limbs = { p, x: 14, y: 38, px: 18, py: 2, rotAmp: 0.02, bobY: 0.2, speed: 2.6, phase: 0 };
+
+      // Colossal amethyst-encrusted body
+      p = new Pixel32(40, 28);
+      p.fillShadedEllipse(20, 14, 17, 12, granite, { rimRgb: [240, 171, 252] });
+      p.fillShadedPoly([[14, 8], [20, 3], [26, 8], [20, 14]], amethyst);
+      p.fillShadedPoly([[10, 16], [15, 13], [19, 19]], amethyst);
+      p.applySelOut();
+      parts.body = { p, x: 13, y: 20, px: 20, py: 14, rotAmp: 0.02, bobY: 1.0, speed: 2.6, phase: 0 };
+
+      // Tusked amethyst-crowned colossus head
+      p = new Pixel32(30, 26);
+      p.fillShadedPoly([[12, 8], [16, 1], [21, 8]], amethyst);
+      p.fillShadedEllipse(16, 14, 11, 9, granite);
+      p.fillShadedPoly([[8, 17], [1, 23], [6, 24], [11, 19]], ivory); // gleaming tusk!
+      p.drawEye(9, 11, "#e879f9", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 4, y: 16, px: 19, py: 14, rotAmp: 0.05, bobY: 1.2, speed: 2.6, phase: 0.4 };
+      return parts;
     }
   },
 
-  // 12. GLACIREX (Ice, Mythic / Champion Ace)
   {
-    id: "glacirex",
-    num: 12,
-    name: "Glacirex",
-    type: "Ice",
-    baseHp: 92,
-    baseAtk: 25,
-    rarity: "Mythic",
+    id: "glacirex", num: 12, name: "Glacirex", type: "Ice",
+    baseHp: 92, baseAtk: 25, rarity: "Mythic",
     description: "A legendary aurora crystal dragon-wolf said to embody the Grand Equation of Balance.",
-    palette: {
-      o: "#0c1b33", // deep polar outline
-      d: "#1d4ed8", // royal frost shadow
-      m: "#38bdf8", // glacier blue
-      h: "#bae6fd", // ice diamond highlight
-      w: "#f8fafc", // pure starlight white
-      a: "#c084fc", // aurora violet shimmer
-      g: "#fef08a", // crown gold
-      e: "#0f172a"
-    },
-    parts: {
-      tail: {
-        x: 21, y: 9, px: 1, py: 12, rotAmp: 0.24, bobY: 0.8, speed: 4.8, phase: 0.9,
-        grid: [
-          "......oooo..",
-          ".....owwaoo.",
-          "....owhaaaao",
-          "...ohmmhaao.",
-          "..ohmmmddo..",
-          ".ohmmmddo...",
-          "oommmdddo...",
-          ".ooddddo....",
-          "..ooooo....."
-        ]
-      },
-      wings: {
-        // sweeping prism-aurora ice wings!
-        x: 13, y: 1, px: 2, py: 14, rotAmp: 0.22, bobY: 1.2, speed: 4.2, phase: 0.2,
-        grid: [
-          "........oooo..",
-          "......oowwwao.",
-          "....oowwhhaaa.",
-          "...owwhhhmmaao",
-          "..owhhhmmmmaao",
-          ".ohhhmmmmmddao",
-          "ohhhmmmmmdddo.",
-          ".oommmmmddddo.",
-          "..oodddddddo..",
-          "....ooooooo..."
-        ]
-      },
-      limbs: {
-        x: 8, y: 21, px: 9, py: 0, rotAmp: 0.04, bobY: 0.2, speed: 3.6, phase: 0,
-        grid: [
-          ".oooo....oooo.",
-          "ohmmmo..ohmmmo",
-          "owdddo..owdddo",
-          ".oooo....oooo."
-        ]
-      },
-      body: {
-        x: 8, y: 14, px: 8, py: 6, rotAmp: 0.03, bobY: 1.0, speed: 3.6, phase: 0,
-        grid: [
-          "...oooooooo...",
-          "..owwhhhhmmo..",
-          ".owwwhhmmmmddo",
-          "owwwhhmmmmmddo",
-          ".owwhmmmmmmddo",
-          "..ohmmmmmmdddo",
-          "..odmmmmmddddo",
-          "...oddddddddo.",
-          "....oooooooo.."
-        ]
-      },
-      head: {
-        x: 3, y: 4, px: 9, py: 10, rotAmp: 0.07, bobY: 1.2, speed: 3.6, phase: 0.4,
-        grid: [
-          "....oo.oo.oo..",
-          "...oggooggoao.",
-          "...owhhmmhaao.",
-          "..owhhhmmmmmmo",
-          ".owhhmmmmmmmmo",
-          "owhmegmmmmmdmo",
-          "ohhhmmmmmmmdmo",
-          "oommwwwwmmdddo",
-          ".oowwwwwwmddo.",
-          "..oooooooooo.."
-        ]
-      }
+    buildParts() {
+      const glacier = makeRamp("#38bdf8", "#0c1b36", "#e0f7ff");
+      const frost = makeRamp("#eef9ff", "#1d4ed8", "#ffffff");
+      const aurora = makeRamp("#c084fc", "#3b0764", "#f5d0fe");
+      const crown = makeRamp("#facc15", "#713f12", "#fef9c3");
+      const parts = {};
+
+      // Starlight aurora comet tail
+      let p = new Pixel32(30, 28);
+      p.fillShadedEllipse(19, 11, 10, 10, aurora, { alpha: 95, mode: 2 });
+      p.fillShadedCapsule(3, 22, 18, 11, 4.5, 5.5, glacier);
+      p.fillShadedPoly([[12, 12], [26, 2], [28, 13], [16, 18]], aurora);
+      p.fillShadedPoly([[15, 11], [24, 5], [22, 13]], frost);
+      p.applySelOut();
+      parts.tail = { p, x: 38, y: 15, px: 3, py: 22, rotAmp: 0.22, bobY: 1.2, speed: 4.8, phase: 0.9 };
+
+      // Sweeping prism-aurora crystal wings!
+      p = new Pixel32(38, 34);
+      p.fillShadedEllipse(20, 15, 16, 13, glacier, { alpha: 80, mode: 2 });
+      p.fillShadedPoly([[3, 26], [17, 2], [35, 5], [29, 19], [14, 28]], glacier);
+      p.fillShadedPoly([[8, 22], [20, 6], [33, 10], [23, 22]], aurora, { alpha: 220 });
+      p.fillShadedPoly([[6, 24], [18, 4], [24, 8], [13, 23]], frost);
+      p.applySelOut();
+      parts.wings = { p, x: 24, y: 2, px: 4, py: 26, rotAmp: 0.22, bobY: 1.7, speed: 4.2, phase: 0.2 };
+
+      // Armored glacier claws
+      p = new Pixel32(32, 18);
+      p.fillShadedCapsule(7, 2, 6, 13, 4, 3.2, glacier);
+      p.fillShadedEllipse(5, 14, 4.5, 2.5, frost);
+      p.fillShadedCapsule(24, 2, 25, 13, 4, 3.2, glacier);
+      p.fillShadedEllipse(24, 14, 4.5, 2.5, frost);
+      p.applySelOut();
+      parts.limbs = { p, x: 15, y: 40, px: 16, py: 2, rotAmp: 0.04, bobY: 0.3, speed: 3.6, phase: 0 };
+
+      // Regal frosted dragon-wolf torso + aurora chest crest
+      p = new Pixel32(34, 26);
+      p.fillShadedEllipse(17, 13, 13.5, 10, glacier, { rimRgb: [192, 132, 252] });
+      p.fillShadedEllipse(11, 13, 8.2, 8.5, frost);
+      p.fillShadedPoly([[8, 12], [11, 7], [14, 12], [11, 17]], aurora);
+      p.applySelOut();
+      parts.body = { p, x: 15, y: 24, px: 17, py: 13, rotAmp: 0.03, bobY: 1.4, speed: 3.6, phase: 0 };
+
+      // Frost-crowned majestic dragon-wolf head
+      p = new Pixel32(34, 30);
+      // Golden triple-point mythic frost crown
+      p.fillShadedPoly([[12, 10], [10, 2], [16, 8]], crown);
+      p.fillShadedPoly([[15, 9], [18, 1], [21, 9]], crown);
+      p.fillShadedPoly([[20, 10], [26, 2], [25, 11]], aurora);
+      p.fillShadedEllipse(17, 17, 11, 9, glacier, { rimRgb: [255, 255, 255] });
+      p.fillShadedEllipse(8, 20, 6.8, 4.6, frost);
+      p.fillShadedPoly([[22, 16], [31, 18], [24, 23]], frost); // frost mane flare
+      p.drawEye(10, 14, "#a855f7", "md", true);
+      p.applySelOut();
+      parts.head = { p, x: 5, y: 6, px: 20, py: 22, rotAmp: 0.07, bobY: 1.7, speed: 3.6, phase: 0.4 };
+      return parts;
     }
   }
 ];
@@ -2553,823 +2483,646 @@ const CREATURE_BY_ID = {};
 CREATURES.forEach(c => { CREATURE_BY_ID[c.id] = c; });
 
 // ============================================================================
-// ASSET CACHE: BAKE CREATURES, TRAINERS, TILES & UI ICONS
+// ASSET CACHE: BAKE 32-BIT CREATURES, 32x42 TRAINERS, 64x84 BOSSES & 32x32 TILES
 // ============================================================================
 const ASSETS = {
-  creatures: {},   // id -> { partName: { canvas, x, y, px, py, rotAmp, bobY, speed, phase } }
-  player: {},      // dir -> [frame0, frame1, frame2]
-  npcs: {},        // npcKey -> [frame0, frame1]
-  bossBattle: {},  // bossKey -> canvas (battle full-body sprite)
-  tiles: {},       // tileName -> canvas or [frame0, frame1, ...]
-  icons: {}        // orb, badges, heart, etc.
+  creatures: {},
+  player: {},
+  npcs: {},
+  bossBattle: {},
+  tiles: {},
+  icons: {}
 };
 
 function bakeCreatureParts() {
   for (const cr of CREATURES) {
+    const rawParts = cr.buildParts();
     const baked = {};
-    for (const [partName, def] of Object.entries(cr.parts)) {
-      const canvas = bakeGrid(def.grid, cr.palette);
-      // Pre-bake pure white silhouette for pixel-perfect hit/capture flashes
-      const whitePal = {};
-      for (const k of Object.keys(cr.palette)) whitePal[k] = "#ffffff";
-      const whiteCanvas = bakeGrid(def.grid, whitePal);
-      baked[partName] = { ...def, canvas, whiteCanvas, w: canvas.width, h: canvas.height };
+    for (const [partName, def] of Object.entries(rawParts)) {
+      const canvas = def.p.toCanvas();
+      const whiteCanvas = def.p.toWhiteCanvas();
+      baked[partName] = {
+        canvas, whiteCanvas,
+        w: canvas.width, h: canvas.height,
+        x: def.x, y: def.y, px: def.px, py: def.py,
+        rotAmp: def.rotAmp, bobY: def.bobY, speed: def.speed, phase: def.phase
+      };
     }
     ASSETS.creatures[cr.id] = baked;
   }
 }
 
 // ============================================================================
-// OVERWORLD CHARACTER SPRITES (16x22 GEN V CHIBI PROPORTIONS)
+// 32-BIT OVERWORLD CHARACTER SPRITES (32x42 NATIVE PIXELS, 4 DIRECTIONS!)
 // ============================================================================
-function buildHumanoidSprites(pal, hasCap = true, capeCol = null) {
-  const p = {
-    o: "#141824", // outline
-    s: "#ffd6b0", // skin
-    z: "#e5ac82", // skin shadow
-    h: pal.hair,
-    d: pal.hairDark,
-    c: pal.cap || pal.hair,
-    w: pal.accent || "#ffffff",
-    j: pal.jacket,
-    k: pal.jacketDark,
-    p: pal.pants,
-    q: pal.pantsDark,
-    b: pal.shoes || "#d94646",
-    e: "#141824",
-    g: capeCol || pal.jacketDark
-  };
+function buildHumanoid32(pal) {
+  const skin = makeRamp("#ffd8b5", "#5c3322", "#fff0e0");
+  const hair = makeRamp(pal.hair, "#121424");
+  const cap = makeRamp(pal.cap || pal.hair, "#141626");
+  const accent = makeRamp(pal.accent || "#ffffff", "#334155");
+  const jacket = makeRamp(pal.jacket, "#111827");
+  const pants = makeRamp(pal.pants, "#0f172a");
+  const shoes = makeRamp(pal.shoes || "#ef4444", "#240d12");
+  const bag = makeRamp(pal.bag || pal.jacketDark || "#991b1b", "#14101f");
 
-  const downBase = [
-    "....oooooooo....",
-    "...occccccccO...",
-    "..occcwwwwccco..",
-    "..occcccccccco..",
-    "..ohddddddddho..",
-    "..ohssssssssho..",
-    "..ohseszzsesho..",
-    "...osssssssso...",
-    "....oooooooo....",
-    "...ojjwwwwjjo...",
-    "..okjjjwwjjjko..",
-    "..okjjjwwjjjko..",
-    "..osjjjwwjjjso..",
-    "..oojjjjjjjjoo..",
-    "...opppqqpppo...",
-    "...oppp..pppo...",
-    "...oppp..pppo...",
-    "...obbo..obbo...",
-    "...oooo..oooo..."
-  ].map(r => r.replace("O", "o"));
+  function makePose(dir, step) {
+    const p = new Pixel32(32, 42);
+    const lOff = step === 1 ? -3 : (step === 2 ? 2 : 0);
+    const rOff = step === 2 ? -3 : (step === 1 ? 2 : 0);
+    const bob = step === 0 ? 0 : -1;
 
-  const downL = downBase.slice();
-  downL[15] = "...oppp..pppo...";
-  downL[16] = "..oppp....pppo..";
-  downL[17] = "..obbo....oooo..";
-  downL[18] = "..oooo..........";
+    if (dir === "down" || dir === "up") {
+      // Legs & sneakers
+      p.fillShadedRect(9, 28 + Math.min(0, lOff), 6, 9, pants);
+      p.fillShadedEllipse(12, 38 + Math.min(0, lOff), 3.6, 2.4, shoes);
+      p.fillShadedRect(17, 28 + Math.min(0, rOff), 6, 9, pants);
+      p.fillShadedEllipse(20, 38 + Math.min(0, rOff), 3.6, 2.4, shoes);
 
-  const downR = downBase.slice();
-  downR[15] = "...oppp..pppo...";
-  downR[16] = "..oppp....pppo..";
-  downR[17] = "..oooo....obbo..";
-  downR[18] = "..........oooo..";
+      // Jacket torso + arms
+      p.fillShadedRect(8, 18 + bob, 16, 12, jacket);
+      p.fillShadedRect(5, 19 + bob - Math.floor(lOff / 2), 4, 8, jacket);
+      p.fillShadedEllipse(7, 27 + bob - Math.floor(lOff / 2), 2.2, 2.2, skin);
+      p.fillShadedRect(23, 19 + bob - Math.floor(rOff / 2), 4, 8, jacket);
+      p.fillShadedEllipse(25, 27 + bob - Math.floor(rOff / 2), 2.2, 2.2, skin);
 
-  const upBase = [
-    "....oooooooo....",
-    "...occcccccco...",
-    "..occcccccccco..",
-    "..occcccccccco..",
-    "..ohhhhhhhhhho..",
-    "..ohddddddddho..",
-    "..ohddddddddho..",
-    "...ohddddddho...",
-    "....oooooooo....",
-    "...oggggggggo...",
-    "..okggggggggko..",
-    "..okggwwwwggko..",
-    "..osggwwwwggso..",
-    "..ooggggggggoo..",
-    "...opppqqpppo...",
-    "...oppp..pppo...",
-    "...oppp..pppo...",
-    "...obbo..obbo...",
-    "...oooo..oooo..."
-  ];
-  const upL = upBase.slice();
-  upL[16] = "..oppp....pppo..";
-  upL[17] = "..obbo....oooo..";
-  upL[18] = "..oooo..........";
-  const upR = upBase.slice();
-  upR[16] = "..oppp....pppo..";
-  upR[17] = "..oooo....obbo..";
-  upR[18] = "..........oooo..";
+      if (dir === "down") {
+        // White front shirt trim / collar
+        p.fillShadedRect(13, 18 + bob, 6, 11, accent);
+      } else {
+        // Backpack on back!
+        p.fillShadedRect(9, 19 + bob, 14, 10, bag);
+        p.fillShadedRect(12, 22 + bob, 8, 4, accent);
+      }
 
-  const leftBase = [
-    "....oooooooo....",
-    "..oocccccccco...",
-    ".occwwccccccco..",
-    "..occcccccccco..",
-    "...ohddddddhho..",
-    "...osssssddhho..",
-    "...oseszssdhho..",
-    "...osssssssho...",
-    "....oooooooo....",
-    "....ojjjjjjgo...",
-    "...okjjwwjjggo..",
-    "...okjjwwjjggo..",
-    "...osjjjjjjgoo..",
-    "....ojjjjjjoo...",
-    "....oppppppo....",
-    "....opppqqpo....",
-    "....opppqqpo....",
-    "....obboobbo....",
-    "....oooooooo...."
-  ];
-  const leftL = leftBase.slice();
-  leftL[15] = "...oppp..qqpo...";
-  leftL[16] = "..oppp....qqpo..";
-  leftL[17] = "..obbo....obbo..";
-  leftL[18] = "..oooo....oooo..";
+      // Head
+      p.fillShadedEllipse(16, 12 + bob, 8.2, 7.6, dir === "down" ? skin : hair);
+      if (dir === "down") {
+        // Hair bangs & glossy eyes
+        p.fillShadedEllipse(16, 8 + bob, 8.6, 4.2, hair);
+        p.drawEye(10, 11 + bob, pal.eye || "#2563eb", "sm", true);
+        p.drawEye(18, 11 + bob, pal.eye || "#2563eb", "sm", false);
+      }
+      // Visor Cap / Crown
+      p.fillShadedEllipse(16, 6 + bob, 9.2, 4.6, cap);
+      if (dir === "down") {
+        p.fillShadedRect(11, 5 + bob, 10, 2, accent);
+        p.fillShadedRect(9, 8 + bob, 14, 2, cap);
+      }
+    } else {
+      // Side profile (left by default, mirrored cleanly for right)
+      const flip = dir === "right";
+      const fx = x => flip ? 31 - x : x;
+      // Back & front legs striding
+      p.fillShadedRect(fx(14) - (flip ? 5 : 0), 28 + Math.min(0, rOff), 6, 9, pants);
+      p.fillShadedEllipse(fx(17 + (step === 2 ? -2 : 1)), 38 + Math.min(0, rOff), 4.0, 2.4, shoes);
+      p.fillShadedRect(fx(11) - (flip ? 5 : 0), 28 + Math.min(0, lOff), 6, 9, pants);
+      p.fillShadedEllipse(fx(13 + (step === 1 ? -2 : 1)), 38 + Math.min(0, lOff), 4.0, 2.4, shoes);
 
-  const leftR = leftBase.slice();
-  leftR[15] = "....opppqqpo....";
-  leftR[16] = "...oppq..oppo...";
-  leftR[17] = "...obbo..obbo...";
-  leftR[18] = "...oooo..oooo...";
+      // Backpack behind torso
+      p.fillShadedRect(fx(19) - (flip ? 6 : 0), 19 + bob, 7, 10, bag);
+      // Torso
+      p.fillShadedRect(fx(10) - (flip ? 11 : 0), 18 + bob, 12, 12, jacket);
+      p.fillShadedRect(fx(10) - (flip ? 4 : 0), 19 + bob, 4, 10, accent);
+      // Swinging arm
+      p.fillShadedRect(fx(13 + Math.floor(lOff / 2)) - (flip ? 3 : 0), 20 + bob, 4, 8, jacket);
+      p.fillShadedEllipse(fx(15 + Math.floor(lOff / 2)), 28 + bob, 2.2, 2.2, skin);
 
-  function mirrorRows(rows) {
-    return rows.map(r => r.split("").reverse().join(""));
+      // Side head + eye + cap visor projecting forward
+      p.fillShadedEllipse(fx(15), 12 + bob, 7.6, 7.5, skin);
+      p.fillShadedEllipse(fx(18), 11 + bob, 5.5, 6.8, hair);
+      p.fillShadedEllipse(fx(15), 6 + bob, 8.4, 4.4, cap);
+      p.fillShadedRect(fx(7) - (flip ? 6 : 0), 7 + bob, 7, 2, cap); // visor!
+      p.fillShadedRect(fx(10) - (flip ? 5 : 0), 5 + bob, 6, 2, accent);
+      p.drawEye(fx(10) - (flip ? 2 : 0), 11 + bob, pal.eye || "#2563eb", "sm", !flip);
+    }
+
+    p.applySelOut();
+    return p.toCanvas();
   }
 
   return {
-    down:  [bakeGrid(downBase, p), bakeGrid(downL, p), bakeGrid(downR, p)],
-    up:    [bakeGrid(upBase, p),   bakeGrid(upL, p),   bakeGrid(upR, p)],
-    left:  [bakeGrid(leftBase, p), bakeGrid(leftL, p), bakeGrid(leftR, p)],
-    right: [bakeGrid(mirrorRows(leftBase), p), bakeGrid(mirrorRows(leftL), p), bakeGrid(mirrorRows(leftR), p)]
+    down:  [makePose("down", 0),  makePose("down", 1),  makePose("down", 2)],
+    up:    [makePose("up", 0),    makePose("up", 1),    makePose("up", 2)],
+    left:  [makePose("left", 0),  makePose("left", 1),  makePose("left", 2)],
+    right: [makePose("right", 0), makePose("right", 1), makePose("right", 2)]
   };
-}
-
-function buildBossBattleSprite(pal) {
-  // 24x32 crisp full-body Gen V boss trainer sprite
-  const p = {
-    o: "#111625",
-    s: "#ffd6b0",
-    z: "#e0a276",
-    h: pal.hair,
-    d: pal.hairDark,
-    a: pal.accent,
-    m: pal.coat,
-    k: pal.coatDark,
-    w: "#f8fafc",
-    p: pal.pants,
-    b: pal.boots || "#1e293b",
-    g: pal.glow || "#fde047",
-    e: "#0f172a"
-  };
-  const grid = [
-    "........oooooooo........",
-    "......oohhhhhhhhoo......",
-    ".....ohhhddddddhhho.....",
-    "....ohhhhaaaaaahhhho....",
-    "....ohhhddddddddhhho....",
-    "....ohhsssssssssshhO....",
-    "....ohhsseessseeshho....",
-    "....ohhssszsszssshho....",
-    ".....ohssssssssssho.....",
-    "......ooossssssooo......",
-    ".....oooomaaaaamooo.....",
-    "....ommmmmmaammmmmmo....",
-    "...ommmmmwwaawwmmmmmo...",
-    "..okmmmmwwwaawwwmmmmko..",
-    "..okmmmwwwwaawwwwmmmko..",
-    ".ookmmmwwwwaawwwwmmmkoo.",
-    ".osokmmwwwwaawwwwmmkoso.",
-    ".oso.ommmggggggmmmo.oso.",
-    "..oo.ommmmmmmmmmmmo.oo..",
-    ".....okmmmmmmmmmmko.....",
-    "....ookmppppppppmkko....",
-    "....okmmppppppppmmko....",
-    "....okm.pppppppp.mko....",
-    "....oo..ppp..ppp..oo....",
-    "........ppp..ppp........",
-    "........ppp..ppp........",
-    ".......oppp..pppo.......",
-    ".......obbb..bbbo.......",
-    ".......obbb..bbbo.......",
-    "......obbbb..bbbbo......",
-    "......ooooo..ooooo......"
-  ].map(r => r.replace("O", "o"));
-  return bakeGrid(grid, p);
-}
-
-function bakeCharacters() {
-  // Player sprite (Gen V crisp crimson cap + royal blue jacket)
-  ASSETS.player = buildHumanoidSprites({
-    hair: "#2b2d42", hairDark: "#141624",
-    cap: "#e63946", accent: "#f8fafc",
-    jacket: "#2563eb", jacketDark: "#1d4ed8",
-    pants: "#334155", pantsDark: "#1e293b",
-    shoes: "#ef4444"
-  }, true, "#991b1b");
-
-  // NPCs
-  const npcDefs = {
-    prof: {
-      hair: "#94a3b8", hairDark: "#64748b", cap: "#cbd5e1", accent: "#14b8a6",
-      jacket: "#f1f5f9", jacketDark: "#cbd5e1", pants: "#334155", pantsDark: "#1e293b", shoes: "#475569"
-    },
-    nurse: {
-      hair: "#f472b6", hairDark: "#db2777", cap: "#ffffff", accent: "#fb7185",
-      jacket: "#fff1f2", jacketDark: "#fecdd3", pants: "#fda4af", pantsDark: "#f43f5e", shoes: "#f43f5e"
-    },
-    ranger: {
-      hair: "#92400e", hairDark: "#78350f", cap: "#15803d", accent: "#fde047",
-      jacket: "#22c55e", jacketDark: "#166534", pants: "#3f6212", pantsDark: "#365314", shoes: "#78350f"
-    },
-    scholar: {
-      hair: "#4338ca", hairDark: "#312e81", cap: "#4338ca", accent: "#38bdf8",
-      jacket: "#4f46e5", jacketDark: "#3730a3", pants: "#1e293b", pantsDark: "#0f172a", shoes: "#334155"
-    },
-    boss_clara: {
-      hair: "#f59e0b", hairDark: "#b45309", cap: "#22c55e", accent: "#fef08a",
-      jacket: "#16a34a", jacketDark: "#14532d", pants: "#15803d", pantsDark: "#14532d", shoes: "#eab308"
-    },
-    boss_viktor: {
-      hair: "#e2e8f0", hairDark: "#94a3b8", cap: "#1e293b", accent: "#facc15",
-      jacket: "#0f172a", jacketDark: "#1e3a8a", pants: "#1e293b", pantsDark: "#0f172a", shoes: "#facc15"
-    },
-    boss_aria: {
-      hair: "#c084fc", hairDark: "#7e22ce", cap: "#6d28d9", accent: "#38bdf8",
-      jacket: "#7c3aed", jacketDark: "#4c1d95", pants: "#312e81", pantsDark: "#1e1b4b", shoes: "#38bdf8"
-    },
-    champion_leon: {
-      hair: "#38bdf8", hairDark: "#0369a1", cap: "#facc15", accent: "#fde047",
-      jacket: "#dc2626", jacketDark: "#7f1d1d", pants: "#1e293b", pantsDark: "#0f172a", shoes: "#eab308"
-    }
-  };
-  for (const [k, pal] of Object.entries(npcDefs)) {
-    ASSETS.npcs[k] = buildHumanoidSprites(pal, true, pal.jacketDark);
-  }
-
-  // Full-body Boss Battle Sprites
-  ASSETS.bossBattle.clara = buildBossBattleSprite({
-    hair: "#f59e0b", hairDark: "#b45309", accent: "#fef08a",
-    coat: "#16a34a", coatDark: "#14532d", pants: "#15803d", boots: "#ca8a04", glow: "#86efac"
-  });
-  ASSETS.bossBattle.viktor = buildBossBattleSprite({
-    hair: "#e2e8f0", hairDark: "#64748b", accent: "#facc15",
-    coat: "#1e3a8a", coatDark: "#0f172a", pants: "#1e293b", boots: "#eab308", glow: "#67e8f9"
-  });
-  ASSETS.bossBattle.aria = buildBossBattleSprite({
-    hair: "#c084fc", hairDark: "#7e22ce", accent: "#38bdf8",
-    coat: "#6d28d9", coatDark: "#3b0764", pants: "#1e1b4b", boots: "#38bdf8", glow: "#f0abfc"
-  });
-  ASSETS.bossBattle.leon = buildBossBattleSprite({
-    hair: "#38bdf8", hairDark: "#0284c7", accent: "#facc15",
-    coat: "#dc2626", coatDark: "#7f1d1d", pants: "#0f172a", boots: "#facc15", glow: "#fef08a"
-  });
 }
 
 // ============================================================================
-// OVERWORLD 16x16 PIXEL-ART TILESETS & ANIMATED FRAMES
+// 32-BIT FULL-BODY BOSS BATTLE SPRITES (64x84 NATIVE PIXELS!)
+// ============================================================================
+function buildBossBattle32(pal) {
+  const p = new Pixel32(64, 84);
+  const skin = makeRamp("#ffd8b5", "#5c3322", "#fff0e0");
+  const hair = makeRamp(pal.hair, "#141628");
+  const coat = makeRamp(pal.coat, "#0f1526");
+  const accent = makeRamp(pal.accent, "#334155");
+  const pants = makeRamp(pal.pants, "#0c111f");
+  const boots = makeRamp(pal.boots || "#1e293b", "#090d16");
+  const glow = makeRamp(pal.glow || "#facc15", "#713f12", "#ffffff");
+
+  // Flowing regal cape behind boss
+  p.fillShadedPoly([[18, 28], [46, 28], [56, 70], [8, 70]], makeRamp(pal.coatDark || pal.coat, "#0a0d1a"));
+  // Boots & legs
+  p.fillShadedCapsule(25, 50, 22, 73, 5.2, 4.5, pants);
+  p.fillShadedCapsule(39, 50, 42, 73, 5.2, 4.5, pants);
+  p.fillShadedRect(17, 68, 10, 12, boots);
+  p.fillShadedRect(37, 68, 10, 12, boots);
+  // Heroic coat & lapels
+  p.fillShadedPoly([[20, 27], [44, 27], [47, 54], [17, 54]], coat);
+  p.fillShadedPoly([[27, 27], [37, 27], [35, 48], [29, 48]], accent);
+  p.fillShadedRect(20, 46, 24, 4, glow); // metallic belt/sash
+  // Arms posed dynamically (one holding Prism Orb!)
+  p.fillShadedCapsule(20, 31, 11, 46, 4.4, 3.6, coat);
+  p.fillShadedEllipse(11, 48, 4.0, 3.8, skin);
+  p.fillShadedCapsule(44, 31, 53, 42, 4.4, 3.6, coat);
+  p.fillShadedEllipse(53, 43, 4.0, 3.8, skin);
+  // Glowing Prism Orb in boss's raised hand!
+  p.fillShadedEllipse(55, 38, 4.5, 4.5, glow);
+
+  // Expressive shaded head & dynamic hair
+  p.fillShadedEllipse(32, 17, 12.5, 11.5, hair);
+  p.fillShadedEllipse(32, 19, 9.5, 8.8, skin);
+  p.fillShadedPoly([[20, 14], [32, 6], [44, 14], [38, 16], [26, 16]], hair);
+  p.fillShadedRect(23, 11, 18, 3, accent); // crown / headband
+  p.drawEye(25, 18, pal.eye || "#38bdf8", "sm", true);
+  p.drawEye(35, 18, pal.eye || "#38bdf8", "sm", false);
+  p.applySelOut();
+  return p.toCanvas();
+}
+
+function bakeCharacters() {
+  ASSETS.player = buildHumanoid32({
+    hair: "#2b2d42", cap: "#e63946", accent: "#f8fafc",
+    jacket: "#2563eb", jacketDark: "#991b1b", bag: "#b91c1c",
+    pants: "#334155", shoes: "#ef4444", eye: "#38bdf8"
+  });
+
+  const npcDefs = {
+    prof: { hair: "#94a3b8", cap: "#e2e8f0", accent: "#14b8a6", jacket: "#f1f5f9", bag: "#0f766e", pants: "#334155", shoes: "#475569", eye: "#0ea5e9" },
+    nurse: { hair: "#f472b6", cap: "#ffffff", accent: "#fb7185", jacket: "#fff1f2", bag: "#e11d48", pants: "#fda4af", shoes: "#f43f5e", eye: "#db2777" },
+    ranger: { hair: "#92400e", cap: "#15803d", accent: "#fde047", jacket: "#22c55e", bag: "#78350f", pants: "#3f6212", shoes: "#78350f", eye: "#16a34a" },
+    scholar: { hair: "#4338ca", cap: "#4338ca", accent: "#38bdf8", jacket: "#4f46e5", bag: "#312e81", pants: "#1e293b", shoes: "#334155", eye: "#38bdf8" },
+    boss_clara: { hair: "#f59e0b", cap: "#16a34a", accent: "#fef08a", jacket: "#22c55e", bag: "#14532d", pants: "#15803d", shoes: "#eab308", eye: "#16a34a" },
+    boss_viktor: { hair: "#e2e8f0", cap: "#1e3a8a", accent: "#facc15", jacket: "#1e293b", bag: "#1d4ed8", pants: "#0f172a", shoes: "#facc15", eye: "#facc15" },
+    boss_aria: { hair: "#c084fc", cap: "#6d28d9", accent: "#38bdf8", jacket: "#7c3aed", bag: "#4c1d95", pants: "#312e81", shoes: "#38bdf8", eye: "#a855f7" },
+    champion_leon: { hair: "#38bdf8", cap: "#facc15", accent: "#fde047", jacket: "#dc2626", bag: "#7f1d1d", pants: "#0f172a", shoes: "#eab308", eye: "#facc15" }
+  };
+  for (const [k, pal] of Object.entries(npcDefs)) ASSETS.npcs[k] = buildHumanoid32(pal);
+
+  ASSETS.bossBattle.clara = buildBossBattle32({ hair: "#f59e0b", accent: "#fef08a", coat: "#16a34a", coatDark: "#14532d", pants: "#15803d", boots: "#ca8a04", glow: "#86efac", eye: "#22c55e" });
+  ASSETS.bossBattle.viktor = buildBossBattle32({ hair: "#e2e8f0", accent: "#facc15", coat: "#1e3a8a", coatDark: "#0f172a", pants: "#1e293b", boots: "#eab308", glow: "#67e8f9", eye: "#facc15" });
+  ASSETS.bossBattle.aria = buildBossBattle32({ hair: "#c084fc", accent: "#38bdf8", coat: "#6d28d9", coatDark: "#3b0764", pants: "#1e1b4b", boots: "#38bdf8", glow: "#f0abfc", eye: "#c084fc" });
+  ASSETS.bossBattle.leon = buildBossBattle32({ hair: "#38bdf8", accent: "#facc15", coat: "#dc2626", coatDark: "#7f1d1d", pants: "#0f172a", boots: "#facc15", glow: "#fef08a", eye: "#38bdf8" });
+}
+
+// ============================================================================
+// 32-BIT OVERWORLD 32x32 PIXEL-ART TILESETS & BUILDINGS!
 // ============================================================================
 function bakeTiles() {
   const T = ASSETS.tiles;
 
-  // 1. Grass variants (Gen V rich emerald-olive meadow palette)
+  // 1. Rich 32x32 dithered meadow grass variants
   T.grass = [0, 1, 2].map(v => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#5db352";
-    ctx.fillRect(0, 0, 16, 16);
-    // Subtle dithered grass tufts
-    ctx.fillStyle = "#4fa346";
-    ctx.fillRect(2, 3, 2, 1); ctx.fillRect(10, 11, 2, 1);
-    ctx.fillStyle = "#72c961";
-    ctx.fillRect(3, 2, 1, 1); ctx.fillRect(11, 10, 1, 1);
-    if (v === 1) {
-      ctx.fillStyle = "#45913d";
-      ctx.fillRect(6, 7, 1, 2); ctx.fillRect(8, 6, 1, 3);
-      ctx.fillStyle = "#80d96c";
-      ctx.fillRect(7, 6, 1, 2);
-    } else if (v === 2) {
-      ctx.fillStyle = "#45913d";
-      ctx.fillRect(12, 3, 2, 1); ctx.fillRect(4, 13, 2, 1);
-      ctx.fillStyle = "#85de71";
-      ctx.fillRect(13, 2, 1, 1);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#56ad4c"; ctx.fillRect(0, 0, 32, 32);
+    // Subtle 32-bit meadow dither & sunlit grass tufts
+    for (let y = 0; y < 32; y += 4) {
+      for (let x = (y % 8 === 0 ? 0 : 2); x < 32; x += 6) {
+        ctx.fillStyle = (x + y + v) % 3 === 0 ? "#4c9e43" : "#64bd58";
+        ctx.fillRect(x, y, 2, 1);
+      }
+    }
+    const tufts = v === 0 ? [[5, 7], [21, 22]] : v === 1 ? [[13, 14], [25, 6]] : [[7, 24], [19, 10]];
+    for (const [tx, ty] of tufts) {
+      ctx.fillStyle = "#367830"; ctx.fillRect(tx, ty + 2, 5, 2);
+      ctx.fillStyle = "#76d165"; ctx.fillRect(tx + 1, ty, 1, 3); ctx.fillRect(tx + 3, ty + 1, 1, 2);
+      ctx.fillStyle = "#9ef285"; ctx.fillRect(tx + 1, ty, 1, 1);
     }
     return c;
   });
 
-  // 2. Animated Tall Grass (3 sway frames + foreground blades overlay!)
+  // 2. Animated 32x32 Tall Grass (lush multi-layered blades + foreground boot-cover!)
   T.tallGrass = [0, 1, 2].map(f => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#43943c";
-    ctx.fillRect(0, 0, 16, 16);
-    const sway = f === 1 ? 1 : (f === 2 ? -1 : 0);
-    // Back blades
-    for (let x = 1; x < 15; x += 3) {
-      ctx.fillStyle = "#1f5924";
-      ctx.fillRect(x, 6, 2, 9);
-      ctx.fillStyle = "#2d7a31";
-      ctx.fillRect(x + sway, 2, 2, 7);
-      ctx.fillStyle = "#68cf55";
-      ctx.fillRect(x + sway, 2, 1, 3);
-    }
-    // Front blades
-    for (let x = 2; x < 15; x += 4) {
-      ctx.fillStyle = "#17421c";
-      ctx.fillRect(x, 10, 2, 6);
-      ctx.fillStyle = "#3ca33d";
-      ctx.fillRect(x - sway, 7, 2, 6);
-      ctx.fillStyle = "#91eb6e";
-      ctx.fillRect(x - sway, 7, 1, 2);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#3a8736"; ctx.fillRect(0, 0, 32, 32);
+    const sway = f === 1 ? 2 : (f === 2 ? -2 : 0);
+    for (let row = 0; row < 3; row++) {
+      const baseY = 12 + row * 9;
+      for (let x = 2 + (row % 2) * 2; x < 30; x += 5) {
+        ctx.fillStyle = "#16451d"; ctx.fillRect(x, baseY - 2, 3, 7);
+        ctx.fillStyle = "#26732d"; ctx.fillRect(x + sway * 0.5, baseY - 6, 3, 8);
+        ctx.fillStyle = "#4ec748"; ctx.fillRect(x + sway, baseY - 9, 2, 7);
+        ctx.fillStyle = "#a3f57a"; ctx.fillRect(x + sway, baseY - 9, 1, 3);
+      }
     }
     return c;
   });
 
-  // Foreground tall-grass blade overlay (covers player's lower legs when standing inside!)
   T.tallGrassFront = [0, 1, 2].map(f => {
-    const { c, ctx } = makeCanvas(16, 16);
-    const sway = f === 1 ? 1 : (f === 2 ? -1 : 0);
-    for (let x = 1; x < 15; x += 3) {
-      ctx.fillStyle = "#18471e";
-      ctx.fillRect(x, 11, 2, 5);
-      ctx.fillStyle = "#3ca33d";
-      ctx.fillRect(x - sway, 9, 2, 5);
-      ctx.fillStyle = "#97f073";
-      ctx.fillRect(x - sway, 9, 1, 2);
+    const { c, ctx } = makeCanvas(32, 32);
+    const sway = f === 1 ? 2 : (f === 2 ? -2 : 0);
+    for (let x = 1; x < 31; x += 5) {
+      ctx.fillStyle = "#133d19"; ctx.fillRect(x, 22, 3, 10);
+      ctx.fillStyle = "#37a63b"; ctx.fillRect(x - sway * 0.5, 19, 3, 9);
+      ctx.fillStyle = "#a3f57a"; ctx.fillRect(x - sway, 18, 1, 4);
     }
     return c;
   });
 
-  // 3. Animated Flowers (3 sway frames)
+  // 3. Animated 32x32 Flowers (multi-petal blossoms with highlights)
   T.flowers = [0, 1, 2].map(f => {
-    const { c, ctx } = makeCanvas(16, 16);
+    const { c, ctx } = makeCanvas(32, 32);
     ctx.drawImage(T.grass[0], 0, 0);
     const dx = f === 1 ? 1 : (f === 2 ? -1 : 0);
     const spots = [
-      { x: 3, y: 3, col: "#ff5c7a", mid: "#ffe45e" },
-      { x: 10, y: 5, col: "#fef08a", mid: "#f97316" },
-      { x: 5, y: 10, col: "#60a5fa", mid: "#ffffff" },
-      { x: 11, y: 11, col: "#ff5c7a", mid: "#ffe45e" }
+      { x: 7, y: 8, col: "#ff4d79", hi: "#ffb3c6", mid: "#fde047" },
+      { x: 21, y: 11, col: "#facc15", hi: "#fef9c3", mid: "#f97316" },
+      { x: 10, y: 22, col: "#38bdf8", hi: "#bae6fd", mid: "#ffffff" },
+      { x: 23, y: 23, col: "#f472b6", hi: "#fbcfe8", mid: "#fde047" }
     ];
     for (const s of spots) {
-      ctx.fillStyle = "#256b2a";
-      ctx.fillRect(s.x, s.y + 2, 2, 2);
-      ctx.fillStyle = s.col;
-      ctx.fillRect(s.x + dx - 1, s.y, 3, 2);
-      ctx.fillRect(s.x + dx, s.y - 1, 1, 4);
-      ctx.fillStyle = s.mid;
-      ctx.fillRect(s.x + dx, s.y, 1, 1);
+      ctx.fillStyle = "#1f5924"; ctx.fillRect(s.x - 1, s.y + 3, 4, 3);
+      ctx.fillStyle = s.col; ctx.fillRect(s.x + dx - 2, s.y - 1, 6, 4); ctx.fillRect(s.x + dx - 1, s.y - 2, 4, 6);
+      ctx.fillStyle = s.hi; ctx.fillRect(s.x + dx - 1, s.y - 2, 2, 2);
+      ctx.fillStyle = s.mid; ctx.fillRect(s.x + dx, s.y, 2, 2);
     }
     return c;
   });
 
-  // 4. Paths & Floors (Town/Meadow, Cave, City, Arena)
+  // 4. Shaded 32x32 Paths, Bridges, Cave, City, Arena Floors
   T.path = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#dfc18d";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#cfa86e";
-    ctx.fillRect(1, 2, 4, 2); ctx.fillRect(9, 7, 5, 2); ctx.fillRect(3, 12, 4, 2);
-    ctx.fillStyle = "#edd4a6";
-    ctx.fillRect(2, 1, 3, 1); ctx.fillRect(10, 6, 3, 1); ctx.fillRect(4, 11, 3, 1);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#d9ba86"; ctx.fillRect(0, 0, 32, 32);
+    const stones = [[2,3,8,5],[14,2,10,6],[4,13,9,6],[17,12,11,6],[2,23,11,6],[16,22,12,6]];
+    for (const [sx, sy, sw, sh] of stones) {
+      ctx.fillStyle = "#bd9962"; ctx.fillRect(sx, sy + 1, sw, sh);
+      ctx.fillStyle = "#e3c796"; ctx.fillRect(sx, sy, sw - 1, sh - 1);
+      ctx.fillStyle = "#f2deb6"; ctx.fillRect(sx + 1, sy, sw - 3, 1);
+    }
     return c;
   })();
 
   T.bridge = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#7c4a21";
-    ctx.fillRect(0, 0, 16, 16);
-    for (let y = 0; y < 16; y += 4) {
-      ctx.fillStyle = "#a36532";
-      ctx.fillRect(1, y + 1, 14, 2);
-      ctx.fillStyle = "#c28046";
-      ctx.fillRect(1, y + 1, 14, 1);
-      ctx.fillStyle = "#4d2b11";
-      ctx.fillRect(0, y, 16, 1);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#5c3416"; ctx.fillRect(0, 0, 32, 32);
+    for (let y = 0; y < 32; y += 8) {
+      ctx.fillStyle = "#3d210d"; ctx.fillRect(0, y, 32, 2);
+      ctx.fillStyle = "#9c5f2c"; ctx.fillRect(3, y + 2, 26, 5);
+      ctx.fillStyle = "#c48145"; ctx.fillRect(3, y + 2, 26, 2);
+      ctx.fillStyle = "#7a471f"; ctx.fillRect(10, y + 4, 6, 1); ctx.fillRect(21, y + 3, 5, 1);
     }
-    // Side rails
-    ctx.fillStyle = "#5c3314";
-    ctx.fillRect(0, 0, 2, 16); ctx.fillRect(14, 0, 2, 16);
+    ctx.fillStyle = "#4d2a10"; ctx.fillRect(0, 0, 4, 32); ctx.fillRect(28, 0, 4, 32);
+    ctx.fillStyle = "#b87439"; ctx.fillRect(1, 0, 2, 32); ctx.fillRect(29, 0, 2, 32);
     return c;
   })();
 
   T.caveFloor = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#363652";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#2b2b42";
-    ctx.fillRect(2, 3, 4, 2); ctx.fillRect(10, 11, 4, 3);
-    ctx.fillStyle = "#48486b";
-    ctx.fillRect(3, 2, 3, 1); ctx.fillRect(11, 10, 2, 1); ctx.fillRect(7, 6, 2, 1);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#2f2f4a"; ctx.fillRect(0, 0, 32, 32);
+    const slabs = [[2,3,12,8],[16,5,13,9],[4,16,13,10],[19,18,11,10]];
+    for (const [sx, sy, sw, sh] of slabs) {
+      ctx.fillStyle = "#222238"; ctx.fillRect(sx, sy + 1, sw, sh);
+      ctx.fillStyle = "#3a3a5c"; ctx.fillRect(sx, sy, sw - 1, sh - 1);
+      ctx.fillStyle = "#4e4e7a"; ctx.fillRect(sx + 1, sy, sw - 4, 2);
+    }
     return c;
   })();
 
   T.caveGrass = [0, 1, 2].map(f => {
-    // Glowing mineral crystal dust encounter patch in Counting Cave!
-    const { c, ctx } = makeCanvas(16, 16);
+    const { c, ctx } = makeCanvas(32, 32);
     ctx.drawImage(T.caveFloor, 0, 0);
-    ctx.fillStyle = "#2c3363";
-    ctx.fillRect(1, 1, 14, 14);
-    ctx.fillStyle = f === 1 ? "#67e8f9" : "#38bdf8";
-    ctx.fillRect(3, 4, 2, 4); ctx.fillRect(10, 8, 2, 5);
-    ctx.fillStyle = f === 2 ? "#f0abfc" : "#a855f7";
-    ctx.fillRect(7, 3, 2, 5); ctx.fillRect(4, 11, 2, 3);
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(3 + (f % 2), 4, 1, 1); ctx.fillRect(7, 3 + (f === 2 ? 1 : 0), 1, 1);
-    ctx.fillRect(10, 8, 1, 1);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.16)"; ctx.fillRect(2, 2, 28, 28);
+    const shards = [[6,8,"#38bdf8"],[15,5,"#c084fc"],[22,14,"#67e8f9"],[9,20,"#a855f7"],[20,23,"#38bdf8"]];
+    shards.forEach(([sx, sy, col], i) => {
+      const glow = (i + f) % 3 === 0;
+      ctx.fillStyle = "#1e1b4b"; ctx.fillRect(sx - 1, sy, 6, 8);
+      ctx.fillStyle = col; ctx.fillRect(sx, sy - 2, 4, 8);
+      ctx.fillStyle = glow ? "#ffffff" : "#e0f2fe"; ctx.fillRect(sx + 1, sy - 2, 2, 3);
+    });
     return c;
   });
 
   T.caveWall = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#18182b";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#262642";
-    ctx.fillRect(1, 1, 14, 11);
-    ctx.fillStyle = "#3b3b61";
-    ctx.fillRect(2, 2, 6, 4); ctx.fillRect(9, 4, 5, 4);
-    ctx.fillStyle = "#525282";
-    ctx.fillRect(2, 2, 4, 1); ctx.fillRect(9, 4, 4, 1);
-    ctx.fillStyle = "#11111f";
-    ctx.fillRect(0, 12, 16, 4);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#141426"; ctx.fillRect(0, 0, 32, 32);
+    ctx.fillStyle = "#232340"; ctx.fillRect(2, 2, 28, 22);
+    ctx.fillStyle = "#383861"; ctx.fillRect(3, 3, 12, 9); ctx.fillRect(17, 7, 12, 10);
+    ctx.fillStyle = "#52528a"; ctx.fillRect(4, 3, 8, 3); ctx.fillRect(18, 7, 8, 3);
+    ctx.fillStyle = "#0e0e1c"; ctx.fillRect(0, 24, 32, 8);
     return c;
   })();
 
   T.cityFloor = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#94a3b8";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#cbd5e1";
-    ctx.fillRect(1, 1, 6, 6); ctx.fillRect(9, 1, 6, 6);
-    ctx.fillRect(1, 9, 6, 6); ctx.fillRect(9, 9, 6, 6);
-    ctx.fillStyle = "#e2e8f0";
-    ctx.fillRect(1, 1, 6, 1); ctx.fillRect(9, 1, 6, 1);
-    ctx.fillRect(1, 9, 6, 1); ctx.fillRect(9, 9, 6, 1);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#8a99ad"; ctx.fillRect(0, 0, 32, 32);
+    for (let y = 0; y < 32; y += 16) {
+      for (let x = 0; x < 32; x += 16) {
+        ctx.fillStyle = "#cbd5e1"; ctx.fillRect(x + 1, y + 1, 14, 14);
+        ctx.fillStyle = "#e2e8f0"; ctx.fillRect(x + 1, y + 1, 14, 2); ctx.fillRect(x + 1, y + 1, 2, 14);
+        ctx.fillStyle = "#94a3b8"; ctx.fillRect(x + 1, y + 14, 14, 1);
+      }
+    }
     return c;
   })();
 
   T.cityRoad = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#475569";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#334155";
-    ctx.fillRect(0, 0, 16, 1); ctx.fillRect(0, 15, 16, 1);
-    ctx.fillStyle = "#64748b";
-    ctx.fillRect(3, 7, 4, 2); ctx.fillRect(11, 7, 3, 2);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#3b4759"; ctx.fillRect(0, 0, 32, 32);
+    ctx.fillStyle = "#252f3d"; ctx.fillRect(0, 0, 32, 2); ctx.fillRect(0, 30, 32, 2);
+    ctx.fillStyle = "#64748b"; ctx.fillRect(4, 14, 9, 4); ctx.fillRect(19, 14, 9, 4);
+    ctx.fillStyle = "#94a3b8"; ctx.fillRect(4, 14, 9, 1); ctx.fillRect(19, 14, 9, 1);
     return c;
   })();
 
   T.arenaMarble = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#e2e8f0";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#f8fafc";
-    ctx.fillRect(1, 1, 14, 14);
-    ctx.fillStyle = "#cbd5e1";
-    ctx.fillRect(0, 15, 16, 1); ctx.fillRect(15, 0, 1, 16);
-    ctx.fillRect(3, 5, 4, 1); ctx.fillRect(9, 10, 4, 1);
-    // Gold filigree corner
-    ctx.fillStyle = "#eab308";
-    ctx.fillRect(1, 1, 2, 2); ctx.fillRect(13, 13, 2, 2);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#cbd5e1"; ctx.fillRect(0, 0, 32, 32);
+    ctx.fillStyle = "#f1f5f9"; ctx.fillRect(1, 1, 30, 30);
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(2, 2, 28, 3);
+    ctx.fillStyle = "#cbd5e1"; ctx.fillRect(6, 10, 8, 2); ctx.fillRect(18, 20, 9, 2);
+    ctx.fillStyle = "#eab308"; ctx.fillRect(2, 2, 4, 4); ctx.fillRect(26, 26, 4, 4);
+    ctx.fillStyle = "#fef08a"; ctx.fillRect(2, 2, 2, 2);
     return c;
   })();
 
   T.arenaCarpet = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#991b1b";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#dc2626";
-    ctx.fillRect(2, 0, 12, 16);
-    ctx.fillStyle = "#facc15";
-    ctx.fillRect(1, 0, 1, 16); ctx.fillRect(14, 0, 1, 16);
-    ctx.fillStyle = "#b91c1c";
-    ctx.fillRect(6, 4, 4, 4); ctx.fillRect(6, 12, 4, 4);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#7f1d1d"; ctx.fillRect(0, 0, 32, 32);
+    ctx.fillStyle = "#dc2626"; ctx.fillRect(4, 0, 24, 32);
+    ctx.fillStyle = "#facc15"; ctx.fillRect(2, 0, 2, 32); ctx.fillRect(28, 0, 2, 32);
+    ctx.fillStyle = "#b91c1c"; ctx.fillRect(11, 6, 10, 8); ctx.fillRect(11, 20, 10, 8);
+    ctx.fillStyle = "#ef4444"; ctx.fillRect(13, 8, 6, 4); ctx.fillRect(13, 22, 6, 4);
     return c;
   })();
 
   T.arenaWall = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#1e293b";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#334155";
-    ctx.fillRect(1, 1, 14, 12);
-    ctx.fillStyle = "#facc15";
-    ctx.fillRect(0, 12, 16, 2);
-    ctx.fillStyle = "#475569";
-    ctx.fillRect(3, 2, 3, 9); ctx.fillRect(10, 2, 3, 9);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#1e293b"; ctx.fillRect(0, 0, 32, 32);
+    ctx.fillStyle = "#334155"; ctx.fillRect(2, 2, 28, 22);
+    ctx.fillStyle = "#475569"; ctx.fillRect(5, 4, 7, 18); ctx.fillRect(20, 4, 7, 18);
+    ctx.fillStyle = "#64748b"; ctx.fillRect(6, 4, 2, 18); ctx.fillRect(21, 4, 2, 18);
+    ctx.fillStyle = "#eab308"; ctx.fillRect(0, 24, 32, 4);
+    ctx.fillStyle = "#fef08a"; ctx.fillRect(0, 24, 32, 1);
     return c;
   })();
 
   T.arenaGrass = [0, 1, 2].map(f => {
-    // Mystical golden-teal sanctuary alcove for Champion Arena encounters
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#134e4a";
-    ctx.fillRect(0, 0, 16, 16);
-    const sway = f === 1 ? 1 : (f === 2 ? -1 : 0);
-    for (let x = 1; x < 15; x += 3) {
-      ctx.fillStyle = "#0f766e";
-      ctx.fillRect(x + sway, 4, 2, 10);
-      ctx.fillStyle = "#2dd4bf";
-      ctx.fillRect(x + sway, 3, 1, 5);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#0f3d3a"; ctx.fillRect(0, 0, 32, 32);
+    const sway = f === 1 ? 2 : (f === 2 ? -2 : 0);
+    for (let x = 2; x < 30; x += 5) {
+      ctx.fillStyle = "#0d9488"; ctx.fillRect(x + sway, 6, 3, 20);
+      ctx.fillStyle = "#5eead4"; ctx.fillRect(x + sway, 5, 1, 10);
     }
-    ctx.fillStyle = "#fde047";
-    ctx.fillRect(4 + sway, 4, 1, 1); ctx.fillRect(11 - sway, 7, 1, 1);
+    ctx.fillStyle = "#fef08a";
+    ctx.fillRect(7 + sway, 7, 2, 2); ctx.fillRect(21 - sway, 15, 2, 2);
     return c;
   });
 
-  // 5. Animated Water (3 frames)
+  // 5. Shimmering 32-bit Animated Water (3 frames with translucent caustic glints!)
   T.water = [0, 1, 2].map(f => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#2589d8";
-    ctx.fillRect(0, 0, 16, 16);
-    ctx.fillStyle = "#1c6fb5";
-    ctx.fillRect(0, 0, 16, 2);
-    ctx.fillStyle = "#4eb3f7";
-    const ox = (f * 5) % 16;
-    ctx.fillRect((2 + ox) % 14, 4, 4, 1);
-    ctx.fillRect((8 + ox) % 14, 10, 5, 1);
-    ctx.fillStyle = "#bae6fd";
-    ctx.fillRect((3 + ox) % 14, 4, 2, 1);
-    ctx.fillRect((10 + ox) % 14, 10, 2, 1);
+    const { c, ctx } = makeCanvas(32, 32);
+    const g = ctx.createLinearGradient(0, 0, 0, 32);
+    g.addColorStop(0, "#1d75c2"); g.addColorStop(1, "#2a93e3");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 32, 32);
+    ctx.fillStyle = "#165c9c"; ctx.fillRect(0, 0, 32, 3);
+    const ox = (f * 10) % 32;
+    ctx.fillStyle = "#67c6ff";
+    ctx.fillRect((4 + ox) % 28, 8, 9, 2);
+    ctx.fillRect((16 + ox) % 26, 20, 10, 2);
+    ctx.fillStyle = "#e0f7ff";
+    ctx.fillRect((6 + ox) % 28, 8, 4, 1);
+    ctx.fillRect((19 + ox) % 26, 20, 4, 1);
     return c;
   });
 
-  // 6. Layered Pine/Deciduous Tree (16x22 so top canopy creates Gen V depth!)
+  // 6. Lush 32-bit Shaded Canopy Tree (32x40 with dappled foliage!)
   T.tree = (() => {
-    const { c, ctx } = makeCanvas(16, 20);
+    const p = new Pixel32(32, 40);
+    const trunk = makeRamp("#7d4b26", "#261408", "#b87948");
+    const leaf = makeRamp("#2f8f3d", "#0e2912", "#88e872");
+    const hiLeaf = makeRamp("#4cc456", "#16451e", "#b8fa98");
     // Ground shadow
-    ctx.fillStyle = "rgba(15, 35, 18, 0.35)";
-    ctx.fillRect(2, 16, 12, 3);
+    p.fillShadedEllipse(16, 35, 12, 4, makeRamp("#153819"), { alpha: 110, mode: 2, flat: true });
     // Trunk
-    ctx.fillStyle = "#5c361a"; ctx.fillRect(6, 12, 4, 6);
-    ctx.fillStyle = "#7d4b26"; ctx.fillRect(7, 12, 2, 5);
-    // Canopy dark outline/shadow
-    ctx.fillStyle = "#164221";
-    ctx.fillRect(2, 3, 12, 11); ctx.fillRect(4, 1, 8, 13);
-    // Canopy midtone
-    ctx.fillStyle = "#236b32";
-    ctx.fillRect(3, 3, 10, 9); ctx.fillRect(5, 2, 6, 10);
-    // Canopy bright leaf clusters
-    ctx.fillStyle = "#3ba145";
-    ctx.fillRect(3, 3, 5, 5); ctx.fillRect(8, 4, 4, 4); ctx.fillRect(5, 2, 6, 3);
-    ctx.fillStyle = "#72d463";
-    ctx.fillRect(4, 3, 3, 2); ctx.fillRect(9, 4, 2, 2); ctx.fillRect(6, 2, 3, 1);
-    return c;
+    p.fillShadedRect(12, 23, 8, 13, trunk);
+    // Layered 32-bit foliage canopy clusters
+    p.fillShadedEllipse(16, 17, 13, 11, leaf);
+    p.fillShadedEllipse(11, 13, 8.5, 7.5, hiLeaf);
+    p.fillShadedEllipse(21, 15, 7.5, 7, leaf);
+    p.fillShadedEllipse(16, 9, 8.5, 6.5, hiLeaf);
+    p.applySelOut();
+    return p.toCanvas();
   })();
 
-  // 7. Fence, Rock, Crystal, Sign, Pillar, Brazier
+  // 7. 32-bit Props: Fence, Rock, Crystal, Sign, Animated Brazier, Heal Pad, Badge Gate
   T.fence = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "rgba(0,0,0,0.2)"; ctx.fillRect(1, 13, 14, 2);
-    ctx.fillStyle = "#6e421f";
-    ctx.fillRect(2, 3, 3, 11); ctx.fillRect(11, 3, 3, 11);
-    ctx.fillRect(0, 6, 16, 2); ctx.fillRect(0, 10, 16, 2);
-    ctx.fillStyle = "#b0713c";
-    ctx.fillRect(2, 3, 2, 10); ctx.fillRect(11, 3, 2, 10);
-    ctx.fillRect(0, 6, 16, 1); ctx.fillRect(0, 10, 16, 1);
-    ctx.fillStyle = "#d99d62";
-    ctx.fillRect(2, 3, 2, 1); ctx.fillRect(11, 3, 2, 1);
-    return c;
+    const p = new Pixel32(32, 32);
+    const wood = makeRamp("#b0713c", "#331b09", "#ebb57c");
+    p.fillShadedRect(4, 6, 6, 22, wood);
+    p.fillShadedRect(22, 6, 6, 22, wood);
+    p.fillShadedRect(0, 12, 32, 4, wood);
+    p.fillShadedRect(0, 20, 32, 4, wood);
+    p.applySelOut();
+    return p.toCanvas();
   })();
 
   T.rock = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "rgba(0,0,0,0.28)"; ctx.fillRect(2, 12, 12, 3);
-    ctx.fillStyle = "#334155"; ctx.fillRect(2, 5, 12, 9); ctx.fillRect(4, 3, 8, 11);
-    ctx.fillStyle = "#64748b"; ctx.fillRect(3, 5, 10, 7); ctx.fillRect(5, 4, 6, 8);
-    ctx.fillStyle = "#94a3b8"; ctx.fillRect(4, 5, 5, 4); ctx.fillRect(5, 4, 4, 2);
-    ctx.fillStyle = "#cbd5e1"; ctx.fillRect(5, 4, 3, 2);
-    return c;
+    const p = new Pixel32(32, 32);
+    const rock = makeRamp("#64748b", "#1e293b", "#cbd5e1");
+    p.fillShadedEllipse(16, 26, 12, 4, rock, { alpha: 90, mode: 2, flat: true });
+    p.fillShadedEllipse(16, 17, 12, 10, rock);
+    p.fillShadedEllipse(12, 14, 6, 5, rock);
+    p.applySelOut();
+    return p.toCanvas();
   })();
 
   T.crystal = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "rgba(10,10,30,0.4)"; ctx.fillRect(2, 13, 12, 2);
-    ctx.fillStyle = "#312e81"; ctx.fillRect(5, 2, 6, 12); ctx.fillRect(2, 6, 4, 8); ctx.fillRect(10, 7, 4, 7);
-    ctx.fillStyle = "#6366f1"; ctx.fillRect(6, 3, 4, 10); ctx.fillRect(3, 7, 2, 6); ctx.fillRect(11, 8, 2, 5);
-    ctx.fillStyle = "#38bdf8"; ctx.fillRect(6, 3, 2, 9); ctx.fillRect(11, 8, 1, 4);
-    ctx.fillStyle = "#e0f2fe"; ctx.fillRect(7, 3, 1, 4); ctx.fillRect(3, 7, 1, 2);
-    return c;
+    const p = new Pixel32(32, 32);
+    const crys = makeRamp("#6366f1", "#1e1b4b", "#a5f3fc");
+    const aqua = makeRamp("#38bdf8", "#0c4a6e", "#ffffff");
+    p.fillShadedEllipse(16, 18, 13, 10, aqua, { alpha: 75, mode: 2 });
+    p.fillShadedPoly([[10, 28], [16, 3], [22, 28]], crys);
+    p.fillShadedPoly([[4, 28], [8, 12], [13, 28]], aqua);
+    p.fillShadedPoly([[19, 28], [24, 13], [28, 28]], aqua);
+    p.applySelOut();
+    return p.toCanvas();
   })();
 
   T.sign = (() => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "rgba(0,0,0,0.25)"; ctx.fillRect(5, 13, 6, 2);
-    ctx.fillStyle = "#5c3314"; ctx.fillRect(7, 9, 2, 5);
-    ctx.fillStyle = "#4d280f"; ctx.fillRect(2, 2, 12, 8);
-    ctx.fillStyle = "#c2864a"; ctx.fillRect(3, 3, 10, 6);
-    ctx.fillStyle = "#e0a96d"; ctx.fillRect(3, 3, 10, 1);
-    ctx.fillStyle = "#6e421f"; ctx.fillRect(4, 5, 8, 1); ctx.fillRect(4, 7, 6, 1);
-    return c;
+    const p = new Pixel32(32, 32);
+    const post = makeRamp("#6e3d19", "#241206", "#a86736");
+    const board = makeRamp("#c98d4e", "#381e0a", "#f2c891");
+    p.fillShadedRect(13, 18, 6, 12, post);
+    p.fillShadedRect(4, 4, 24, 16, board);
+    // Inscribed lines
+    for (let x = 8; x < 24; x++) { p.setPx(x, 10, [92, 51, 20]); p.setPx(x, 14, [92, 51, 20]); }
+    p.applySelOut();
+    return p.toCanvas();
   })();
 
   T.brazier = [0, 1, 2].map(f => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#334155"; ctx.fillRect(4, 9, 8, 6);
-    ctx.fillStyle = "#eab308"; ctx.fillRect(3, 8, 10, 2); ctx.fillRect(5, 14, 6, 1);
-    // Animated flame
-    const dx = f === 1 ? 1 : (f === 2 ? -1 : 0);
-    ctx.fillStyle = "#ea580c"; ctx.fillRect(5, 4, 6, 4); ctx.fillRect(6 + dx, 2, 4, 3);
-    ctx.fillStyle = "#facc15"; ctx.fillRect(6, 5, 4, 3); ctx.fillRect(7 + dx, 3, 2, 2);
-    ctx.fillStyle = "#fef9c3"; ctx.fillRect(7, 6, 2, 2);
-    return c;
+    const p = new Pixel32(32, 32);
+    const iron = makeRamp("#475569", "#0f172a", "#94a3b8");
+    const gold = makeRamp("#eab308", "#713f12", "#fef08a");
+    const fire = makeRamp("#f97316", "#7c1d0e", "#fef08a");
+    const dx = f === 1 ? 2 : (f === 2 ? -2 : 0);
+    p.fillShadedEllipse(16, 10, 10, 8, fire, { alpha: 90, mode: 2 });
+    p.fillShadedRect(8, 18, 16, 12, iron);
+    p.fillShadedRect(6, 16, 20, 4, gold);
+    p.fillShadedPoly([[10, 16], [16 + dx, 3], [22, 16]], fire);
+    p.fillShadedPoly([[13, 16], [16 + dx * 0.5, 8], [19, 16]], gold);
+    p.applySelOut();
+    return p.toCanvas();
   });
 
-  // 8. Animated Healing Station Pad (3 pulse frames)
   T.healPad = [0, 1, 2].map(f => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#1e293b"; ctx.fillRect(1, 1, 14, 14);
-    ctx.fillStyle = f === 1 ? "#38bdf8" : "#0ea5e9";
-    ctx.fillRect(2, 2, 12, 12);
-    ctx.fillStyle = "#f8fafc"; ctx.fillRect(3, 3, 10, 10);
-    // Rose healing cross
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#1e293b"; ctx.fillRect(2, 2, 28, 28);
+    ctx.fillStyle = f === 1 ? "#38bdf8" : "#0284c7"; ctx.fillRect(4, 4, 24, 24);
+    ctx.fillStyle = "#f8fafc"; ctx.fillRect(6, 6, 20, 20);
     ctx.fillStyle = f === 2 ? "#fb7185" : "#e11d48";
-    ctx.fillRect(6, 4, 4, 8); ctx.fillRect(4, 6, 8, 4);
-    ctx.fillStyle = "#ffe4e6";
-    ctx.fillRect(7, 5, 2, 2);
+    ctx.fillRect(12, 8, 8, 16); ctx.fillRect(8, 12, 16, 8);
+    ctx.fillStyle = "#ffe4e6"; ctx.fillRect(13, 9, 4, 4);
+    if (f === 1) {
+      ctx.fillStyle = "rgba(103, 232, 249, 0.35)"; ctx.fillRect(0, 0, 32, 32);
+    }
     return c;
   });
 
-  // 9. Badge Gate (locked shimmering forcefield vs open arch)
   T.gateLocked = [0, 1, 2].map(f => {
-    const { c, ctx } = makeCanvas(16, 16);
-    ctx.fillStyle = "#1e293b"; ctx.fillRect(0, 0, 3, 16); ctx.fillRect(13, 0, 3, 16);
-    ctx.fillStyle = f === 1 ? "rgba(244,63,94,0.85)" : "rgba(225,29,72,0.65)";
-    ctx.fillRect(3, 2, 10, 12);
+    const { c, ctx } = makeCanvas(32, 32);
+    ctx.fillStyle = "#1e293b"; ctx.fillRect(0, 0, 6, 32); ctx.fillRect(26, 0, 6, 32);
+    ctx.fillStyle = "#475569"; ctx.fillRect(1, 2, 3, 28); ctx.fillRect(28, 2, 3, 28);
+    ctx.fillStyle = f === 1 ? "rgba(244,63,94,0.8)" : "rgba(225,29,72,0.58)";
+    ctx.fillRect(6, 4, 20, 24);
     ctx.fillStyle = "#fef08a";
-    ctx.fillRect(6, 5, 4, 5); ctx.fillRect(7, 3, 2, 2);
-    ctx.fillStyle = "#1e293b";
-    ctx.fillRect(7, 7, 2, 2);
+    ctx.fillRect(12, 11, 8, 9); ctx.fillRect(14, 7, 4, 4);
+    ctx.fillStyle = "#1e293b"; ctx.fillRect(14, 14, 4, 4);
     return c;
   });
 
-  // 10. Multi-Tile Buildings (baked whole for ultra-crisp roofs, shingles, windows, doors!)
-  function bakeBuilding(wTiles, hTiles, roofCol, roofDark, wallCol, labelCol, style) {
-    const w = wTiles * 16, h = hTiles * 16;
+  // 8. Detailed 32-bit Multi-Tile Buildings (32px per tile!)
+  function bakeBuilding32(wTiles, hTiles, roofCol, roofDark, wallCol, labelCol, style) {
+    const w = wTiles * 32, h = hTiles * 32;
     const { c, ctx } = makeCanvas(w, h);
-    // Shadow
-    ctx.fillStyle = "rgba(10,20,30,0.3)";
-    ctx.fillRect(2, h - 3, w - 2, 3);
-    // Wall
-    ctx.fillStyle = "#1e293b"; ctx.fillRect(2, 14, w - 4, h - 16);
-    ctx.fillStyle = wallCol; ctx.fillRect(3, 15, w - 6, h - 18);
-    // Wall base trim
-    ctx.fillStyle = "#94a3b8"; ctx.fillRect(3, h - 6, w - 6, 3);
-    // Roof
-    const roofH = Math.floor(h * 0.45);
-    ctx.fillStyle = "#111827"; ctx.fillRect(0, 2, w, roofH);
-    ctx.fillStyle = roofCol; ctx.fillRect(1, 3, w - 2, roofH - 2);
-    // Roof shingle lines
-    ctx.fillStyle = roofDark;
-    for (let y = 6; y < roofH; y += 4) ctx.fillRect(2, y, w - 4, 1);
-    ctx.fillStyle = "rgba(255,255,255,0.25)";
-    ctx.fillRect(2, 4, w - 4, 2);
-    // Door
-    const dx = Math.floor(w / 2) - 6;
-    ctx.fillStyle = "#1e293b"; ctx.fillRect(dx, h - 16, 12, 13);
-    ctx.fillStyle = style === "heal" ? "#38bdf8" : (style === "gym" ? "#facc15" : "#78350f");
-    ctx.fillRect(dx + 1, h - 15, 10, 12);
-    ctx.fillStyle = "#fef08a"; ctx.fillRect(dx + 8, h - 9, 2, 2);
-    // Windows
-    const winYs = h - 16;
-    const winXs = [6, w - 16];
-    for (const wx of winXs) {
-      if (wx + 10 < dx || wx > dx + 12) {
-        ctx.fillStyle = "#1e293b"; ctx.fillRect(wx, winYs, 10, 9);
-        ctx.fillStyle = "#38bdf8"; ctx.fillRect(wx + 1, winYs + 1, 8, 7);
-        ctx.fillStyle = "#e0f2fe"; ctx.fillRect(wx + 2, winYs + 2, 3, 2);
+    // Soft ground shadow
+    ctx.fillStyle = "rgba(8, 16, 28, 0.35)";
+    ctx.fillRect(4, h - 6, w - 4, 6);
+    // Wall structure with subtle siding lines
+    ctx.fillStyle = "#111827"; ctx.fillRect(4, 26, w - 8, h - 30);
+    ctx.fillStyle = wallCol; ctx.fillRect(6, 28, w - 12, h - 34);
+    ctx.fillStyle = "rgba(15, 23, 42, 0.08)";
+    for (let y = 34; y < h - 10; y += 6) ctx.fillRect(6, y, w - 12, 1);
+    // Foundation trim
+    ctx.fillStyle = "#64748b"; ctx.fillRect(6, h - 12, w - 12, 6);
+    ctx.fillStyle = "#94a3b8"; ctx.fillRect(6, h - 12, w - 12, 2);
+
+    // Shingled 32-bit pitched roof
+    const roofH = Math.floor(h * 0.46);
+    ctx.fillStyle = "#0f172a"; ctx.fillRect(0, 4, w, roofH);
+    const rg = ctx.createLinearGradient(0, 6, 0, roofH);
+    rg.addColorStop(0, roofCol); rg.addColorStop(1, roofDark);
+    ctx.fillStyle = rg; ctx.fillRect(2, 6, w - 4, roofH - 4);
+    ctx.fillStyle = "rgba(0,0,0,0.22)";
+    for (let y = 12; y < roofH; y += 7) ctx.fillRect(3, y, w - 6, 2);
+    ctx.fillStyle = "rgba(255,255,255,0.26)"; ctx.fillRect(4, 7, w - 8, 3);
+
+    // Detailed doorway
+    const dx = Math.floor(w / 2) - 12;
+    ctx.fillStyle = "#0f172a"; ctx.fillRect(dx, h - 32, 24, 26);
+    ctx.fillStyle = style === "heal" ? "#38bdf8" : (style === "gym" ? "#eab308" : "#78350f");
+    ctx.fillRect(dx + 2, h - 30, 20, 24);
+    ctx.fillStyle = "rgba(255,255,255,0.22)"; ctx.fillRect(dx + 4, h - 28, 7, 18);
+    ctx.fillStyle = "#fef08a"; ctx.fillRect(dx + 16, h - 18, 3, 3);
+
+    // Glossy sky-reflecting windows
+    const winY = h - 32;
+    for (const wx of [12, w - 32]) {
+      if (wx + 20 < dx || wx > dx + 24) {
+        ctx.fillStyle = "#0f172a"; ctx.fillRect(wx, winY, 20, 18);
+        ctx.fillStyle = "#38bdf8"; ctx.fillRect(wx + 2, winY + 2, 16, 14);
+        ctx.fillStyle = "#bae6fd"; ctx.fillRect(wx + 3, winY + 3, 7, 5);
+        ctx.fillStyle = "#ffffff"; ctx.fillRect(wx + 4, winY + 4, 3, 2);
+        ctx.fillStyle = "#1e293b"; ctx.fillRect(wx + 9, winY + 2, 2, 14); ctx.fillRect(wx + 2, winY + 9, 16, 2);
       }
     }
-    // Emblem / Sign on Roof
-    const ex = Math.floor(w / 2) - 5;
-    ctx.fillStyle = "#0f172a"; ctx.fillRect(ex, 6, 10, 8);
-    ctx.fillStyle = labelCol; ctx.fillRect(ex + 1, 7, 8, 6);
+
+    // Roof Emblem Plaque
+    const ex = Math.floor(w / 2) - 11;
+    ctx.fillStyle = "#0f172a"; ctx.fillRect(ex, 12, 22, 16);
+    ctx.fillStyle = labelCol; ctx.fillRect(ex + 2, 14, 18, 12);
     if (style === "heal") {
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(ex + 4, 8, 2, 4); ctx.fillRect(ex + 3, 9, 4, 2);
+      ctx.fillStyle = "#ffffff"; ctx.fillRect(ex + 9, 16, 4, 8); ctx.fillRect(ex + 7, 18, 8, 4);
     } else if (style === "lab") {
-      ctx.fillStyle = "#0f172a";
-      ctx.fillRect(ex + 3, 8, 4, 4);
-      ctx.fillStyle = "#38bdf8"; ctx.fillRect(ex + 4, 9, 2, 2);
+      ctx.fillStyle = "#0f172a"; ctx.fillRect(ex + 6, 16, 10, 8);
+      ctx.fillStyle = "#38bdf8"; ctx.fillRect(ex + 8, 18, 6, 4);
     } else if (style === "gym") {
-      ctx.fillStyle = "#fef08a";
-      ctx.fillRect(ex + 4, 8, 2, 4); ctx.fillRect(ex + 2, 9, 6, 2);
+      ctx.fillStyle = "#fef08a"; ctx.fillRect(ex + 9, 16, 4, 8); ctx.fillRect(ex + 5, 18, 12, 4);
     }
     return c;
   }
 
-  T.houseRed   = bakeBuilding(4, 3, "#dc2626", "#991b1b", "#f8fafc", "#facc15", "house");
-  T.houseBlue  = bakeBuilding(4, 3, "#2563eb", "#1d4ed8", "#f1f5f9", "#38bdf8", "house");
-  T.labBuild   = bakeBuilding(5, 3, "#0d9488", "#115e59", "#e2e8f0", "#38bdf8", "lab");
-  T.healBuild  = bakeBuilding(4, 3, "#e11d48", "#9f1239", "#fff1f2", "#fb7185", "heal");
-  T.gymBuild   = bakeBuilding(5, 3, "#7c3aed", "#4c1d95", "#e2e8f0", "#facc15", "gym");
-  T.cityTower  = bakeBuilding(4, 4, "#0284c7", "#075985", "#cbd5e1", "#38bdf8", "gym");
+  T.houseRed  = bakeBuilding32(4, 3, "#ef4444", "#991b1b", "#f8fafc", "#facc15", "house");
+  T.houseBlue = bakeBuilding32(4, 3, "#3b82f6", "#1d4ed8", "#f1f5f9", "#38bdf8", "house");
+  T.labBuild  = bakeBuilding32(5, 3, "#14b8a6", "#115e59", "#e2e8f0", "#38bdf8", "lab");
+  T.healBuild = bakeBuilding32(4, 3, "#f43f5e", "#9f1239", "#fff1f2", "#fb7185", "heal");
+  T.gymBuild  = bakeBuilding32(5, 3, "#8b5cf6", "#4c1d95", "#e2e8f0", "#facc15", "gym");
+  T.cityTower = bakeBuilding32(4, 4, "#0ea5e9", "#075985", "#cbd5e1", "#38bdf8", "gym");
 
-  // 11. UI Pixel Icons: Prism Capture Orb & 4 Badges!
-  ASSETS.icons.orb = bakeGrid([
-    "....oooo....",
-    "..ooccccoo..",
-    ".occhhhccco.",
-    ".occhhcccco.",
-    "ooccccccccoo",
-    "ooooppppoooo",
-    "ooopwwwwpooo",
-    "oowwppppwwoo",
-    ".owwwwwwwwo.",
-    ".owwwddwwwo.",
-    "..ooddddoo..",
-    "....oooo...."
-  ], {
-    o: "#0f172a", c: "#06b6d4", h: "#a5f3fc", p: "#1e293b", w: "#f8fafc", d: "#94a3b8"
-  });
+  // 9. 32-bit Shaded Prism Orbs & Badges (24x24 native pixels!)
+  function bakeOrb(closed) {
+    const p = new Pixel32(24, 24);
+    const top = makeRamp("#06b6d4", "#0f172a", "#a5f3fc");
+    const bot = makeRamp("#f1f5f9", "#0f172a", "#ffffff");
+    const band = makeRamp("#1e293b", "#090d16", "#475569");
+    const core = closed ? makeRamp("#facc15", "#713f12", "#fef9c3") : makeRamp("#ffffff", "#0f172a", "#ffffff");
+    p.fillShadedEllipse(12, 12, 9.5, 9.5, bot);
+    // Top cyan hemisphere
+    for (let y = 2; y <= 11; y++) {
+      for (let x = 2; x <= 22; x++) {
+        if ((x - 12) ** 2 + (y - 12) ** 2 <= 90) {
+          const lit = (x - 9) ** 2 + (y - 7) ** 2 < 12;
+          p.setPx(x, y, lit ? top[5] : (y < 9 ? top[4] : top[3]), 255, top[0]);
+        }
+      }
+    }
+    p.fillShadedRect(3, 11, 18, 2, band, { bevel: false });
+    p.fillShadedEllipse(12, 12, 3.6, 3.6, band);
+    p.fillShadedEllipse(12, 12, 2.2, 2.2, core);
+    p.applySelOut();
+    return p.toCanvas();
+  }
+  ASSETS.icons.orb = bakeOrb(false);
+  ASSETS.icons.orbClosed = bakeOrb(true);
 
-  ASSETS.icons.orbClosed = bakeGrid([
-    "....oooo....",
-    "..ooccccoo..",
-    ".occhhhccco.",
-    ".occhhcccco.",
-    "ooccccccccoo",
-    "ooooppppoooo",
-    "ooopyyyyoooo",
-    "oowwppppwwoo",
-    ".owwwwwwwwo.",
-    ".owwwddwwwo.",
-    "..ooddddoo..",
-    "....oooo...."
-  ], {
-    o: "#0f172a", c: "#06b6d4", h: "#a5f3fc", p: "#1e293b", y: "#facc15", w: "#f8fafc", d: "#94a3b8"
-  });
-
-  // Badges (12x12 pixel art)
-  ASSETS.icons.badge1 = bakeGrid([
-    "....oooo....",
-    "..oohhhhoo..",
-    ".ohhhmmhhho.",
-    "ohhhmmmmhhho",
-    "ohmmmyymmmho",
-    "ohmmmyymmmho",
-    "ohmmmmmmmmho",
-    ".odmmmmmmmo.",
-    "..ooddddoo..",
-    "....oooo...."
-  ], { o: "#052e16", h: "#86efac", m: "#22c55e", d: "#15803d", y: "#fef08a" });
-
-  ASSETS.icons.badge2 = bakeGrid([
-    ".....oo.....",
-    "....oyyo....",
-    "...oyhhyo...",
-    "..oyhccyho..",
-    ".oyhccccyho.",
-    ".oyccccccyo.",
-    "..odccccdo..",
-    "...odccdo...",
-    "....oddo....",
-    ".....oo....."
-  ], { o: "#172554", y: "#facc15", h: "#fef08a", c: "#38bdf8", d: "#1d4ed8" });
-
-  ASSETS.icons.badge3 = bakeGrid([
-    ".oo..oo..oo.",
-    "oggooggooggo",
-    "ogppppppppgo",
-    "oppgppppggpo",
-    ".oppppppppo.",
-    ".odppppppdo.",
-    "..oddddddo..",
-    "...oooooo..."
-  ], { o: "#2e1065", g: "#facc15", p: "#a855f7", d: "#6b21a8" });
-
-  ASSETS.icons.badgeChamp = bakeGrid([
-    "..oo....oo..",
-    ".oggo..oggo.",
-    "oggwggggwggo",
-    "oggggrrggggo",
-    ".oggrrrrggo.",
-    "..oggrrggo..",
-    "...oggggo...",
-    "..ooggggoo..",
-    ".oggggggggo.",
-    ".oooooooooo."
-  ], { o: "#451a03", g: "#facc15", w: "#fef9c3", r: "#ef4444" });
+  function bakeBadge(mainHex, hiHex) {
+    const p = new Pixel32(24, 24);
+    const r = makeRamp(mainHex, "#0f172a", hiHex);
+    p.fillShadedPoly([[12, 2], [21, 10], [17, 21], [7, 21], [3, 10]], r);
+    p.fillShadedEllipse(12, 12, 4, 4, makeRamp("#fef08a", "#78350f", "#ffffff"));
+    p.applySelOut();
+    return p.toCanvas();
+  }
+  ASSETS.icons.badge1 = bakeBadge("#22c55e", "#bbf7d0");
+  ASSETS.icons.badge2 = bakeBadge("#38bdf8", "#e0f2fe");
+  ASSETS.icons.badge3 = bakeBadge("#a855f7", "#f5d0fe");
+  ASSETS.icons.badgeChamp = bakeBadge("#facc15", "#fef9c3");
 }
 
 // ============================================================================
-// GEN V HYBRID MULTI-PART CREATURE RENDERER
-// ============================================================================
-// Renders a creature with independent animated parts (tail, wings, limbs, body,
-// head), breathing sway, attack lunge/windup, hit flash, dissolve fainting,
-// and front-vs-back perspective layering.
+// GEN V 32-BIT MULTI-PART CREATURE RENDERER (NATIVE 64x64 RIG!)
 // ============================================================================
 function drawAnimatedCreature(ctx, creatureId, x, y, opts = {}) {
   const parts = ASSETS.creatures[creatureId];
   if (!parts) return;
   const {
-    scale = 1.4,
+    scale = 1.0,
     time = 0,
-    facingRight = false, // true for player foreground creature (3/4 back hero view)
-    state = "idle",      // idle, windup, lunge, hit, faint, captured
-    stateT = 0,          // 0..1 progress of action
+    facingRight = false,
+    state = "idle",
+    stateT = 0,
     flashWhite = false,
     alpha = 1
   } = opts;
@@ -3377,50 +3130,46 @@ function drawAnimatedCreature(ctx, creatureId, x, y, opts = {}) {
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
 
-  // Faint sink + scanline clip
   let sinkY = 0;
   if (state === "faint") {
-    sinkY = stateT * 28 * scale;
+    sinkY = stateT * 52 * scale;
     ctx.globalAlpha = Math.max(0, 1 - stateT);
   }
-  // Captured shrink beam
   let captureScale = 1;
   if (state === "captured") {
     captureScale = Math.max(0.05, 1 - stateT);
   }
 
-  // Action offsets
   let ox = 0, oy = 0, bodyTilt = 0, squashX = 1, squashY = 1;
   if (state === "windup") {
     const w = Math.sin(stateT * Math.PI);
-    ox = (facingRight ? -7 : 7) * w;
-    oy = 3 * w;
+    ox = (facingRight ? -14 : 14) * w;
+    oy = 6 * w;
     squashX = 1 + 0.1 * w;
     squashY = 1 - 0.1 * w;
     bodyTilt = (facingRight ? -0.14 : 0.14) * w;
   } else if (state === "lunge") {
     const l = Math.sin(stateT * Math.PI);
-    ox = (facingRight ? 26 : -26) * l;
-    oy = (facingRight ? -10 : 8) * l;
+    ox = (facingRight ? 52 : -52) * l;
+    oy = (facingRight ? -20 : 16) * l;
     squashX = 1 + 0.08 * l;
     bodyTilt = (facingRight ? 0.12 : -0.12) * l;
   } else if (state === "hit") {
-    const shake = Math.sin(stateT * Math.PI * 6) * (1 - stateT) * 6;
-    ox = shake + (facingRight ? -5 : 5) * (1 - stateT);
+    const shake = Math.sin(stateT * Math.PI * 6) * (1 - stateT) * 12;
+    ox = shake + (facingRight ? -10 : 10) * (1 - stateT);
     bodyTilt = (facingRight ? -0.15 : 0.15) * (1 - stateT);
   }
 
-  // Subtle idle breathing squash/stretch
   const breathe = Math.sin(time * 3.8);
   squashY *= 1 + breathe * 0.025;
   squashX *= 1 - breathe * 0.015;
 
-  // Ground shadow under creature
+  // Ground shadow directly beneath creature
   if (state !== "faint" && state !== "captured") {
     ctx.save();
-    ctx.fillStyle = "rgba(10, 18, 30, 0.32)";
+    ctx.fillStyle = "rgba(8, 16, 28, 0.36)";
     ctx.beginPath();
-    ctx.ellipse(x, y + 2 * scale, (14 + breathe * 0.8) * scale, 4.2 * scale, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, y + 3 * scale, (26 + breathe * 1.4) * scale, 7.5 * scale, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -3429,14 +3178,12 @@ function drawAnimatedCreature(ctx, creatureId, x, y, opts = {}) {
   ctx.scale((facingRight ? -scale : scale) * squashX * captureScale, scale * squashY * captureScale);
   ctx.rotate(bodyTilt);
 
-  // Layer order: in back/hero view (facingRight), tail & wings sit slightly more forward
-  // to emphasize heroic 3/4 rear silhouette!
   const order = facingRight
     ? ["limbs", "head", "body", "wings", "tail"]
     : ["tail", "wings", "limbs", "body", "head"];
 
-  const rigCenterX = 16;
-  const rigBottomY = 29;
+  const rigCenterX = 32;
+  const rigBottomY = 56;
 
   for (const name of order) {
     const p = parts[name];
@@ -3447,10 +3194,9 @@ function drawAnimatedCreature(ctx, creatureId, x, y, opts = {}) {
     let dy = wave * (p.bobY || 0);
     let rot = wave * (p.rotAmp || 0);
 
-    // Extra expressive limb/wing energy during attack
     if (state === "windup" || state === "lunge") {
       if (name === "wings" || name === "tail") rot *= 2.4;
-      if (name === "head") dy -= 1.2;
+      if (name === "head") dy -= 2.4;
     }
 
     ctx.save();
@@ -3463,11 +3209,11 @@ function drawAnimatedCreature(ctx, creatureId, x, y, opts = {}) {
   ctx.restore();
 }
 
-// Bake a mini static portrait (36x36) for UI cards / MathDex / Party slots!
+// Bake crisp 64x64 32-bit portrait for UI cards / MathDex / Party slots!
 function renderCreaturePortraitDataURL(creatureId, size = 64) {
   const { c, ctx } = makeCanvas(size, size);
-  drawAnimatedCreature(ctx, creatureId, size / 2, size * 0.84, {
-    scale: size / 34,
+  drawAnimatedCreature(ctx, creatureId, size / 2, size * 0.88, {
+    scale: size / 64,
     time: 0.4,
     facingRight: false
   });
@@ -5099,6 +4845,9 @@ const BattleEngine = (() => {
 
   function render(ctx) {
     if (!b) return;
+    ctx.save();
+    ctx.scale(2, 2);
+
     const W = 256, H = 192;
     const ambientDrift = Math.sin(b.t * 0.85) * 4.5;
     const shakeX = b.shakeT > 0 ? (Math.random() - 0.5) * b.shakeMag * 2 : 0;
@@ -5107,29 +4856,28 @@ const BattleEngine = (() => {
     const totalCamY = b.camY + shakeY;
 
     ctx.save();
-    // Apply 2.5D camera zoom centered on battle arena
     ctx.translate(W / 2, H / 2 - 8);
     ctx.scale(b.camZoom, b.camZoom);
     ctx.translate(-W / 2 - totalCamX * 0.35, -H / 2 + 8 - totalCamY * 0.35);
 
-    // 1. Atmospheric background with parallax
     drawBattleBackground(ctx, b.bgTheme, b.t, totalCamX);
-
-    // 2. Luminous radial elliptical battle platforms (matching reference screenshot!)
     drawPlatform(ctx, 184 - totalCamX * 0.25, 96, 54, 15, b.bgTheme);
     drawPlatform(ctx, 64  - totalCamX * 0.55, 174, 72, 20, b.bgTheme);
 
-    // 3. Boss Trainer Sprite (during Boss Intro!)
     if (b.showBossTrainer && b.boss && ASSETS.bossBattle[b.boss.id]) {
       const spr = ASSETS.bossBattle[b.boss.id];
       const bob = Math.sin(b.t * 3.5) * 1.2;
-      ctx.drawImage(spr, Math.round(b.bossTrainerX - 24 - totalCamX * 0.25), Math.round(38 + bob), 48, 62);
+      ctx.save();
+      ctx.scale(0.5, 0.5);
+      ctx.drawImage(spr, Math.round((b.bossTrainerX - totalCamX * 0.25) * 2 - 48), Math.round((36 + bob) * 2), 96, 126);
+      ctx.restore();
     }
 
-    // 4. Wild / Boss Creature (upper-right background)
     if (b.eAlpha > 0.01) {
-      drawAnimatedCreature(ctx, b.enemy.id, 184 - totalCamX * 0.25, 94, {
-        scale: 1.52,
+      ctx.save();
+      ctx.scale(0.5, 0.5);
+      drawAnimatedCreature(ctx, b.enemy.id, (184 - totalCamX * 0.25) * 2, 94 * 2, {
+        scale: 1.68,
         time: b.t,
         facingRight: false,
         state: b.eState,
@@ -5137,12 +4885,14 @@ const BattleEngine = (() => {
         flashWhite: b.eFlash,
         alpha: b.eAlpha
       });
+      ctx.restore();
     }
 
-    // 5. Player Active Creature (LARGE lower-left foreground rising behind translucent dialogue bar!)
     if (b.pAlpha > 0.01) {
-      drawAnimatedCreature(ctx, b.player.id, 64 - totalCamX * 0.55, 178, {
-        scale: 2.35,
+      ctx.save();
+      ctx.scale(0.5, 0.5);
+      drawAnimatedCreature(ctx, b.player.id, (64 - totalCamX * 0.55) * 2, 178 * 2, {
+        scale: 2.5,
         time: b.t + 0.5,
         facingRight: true,
         state: b.pState,
@@ -5150,9 +4900,9 @@ const BattleEngine = (() => {
         flashWhite: b.pFlash,
         alpha: b.pAlpha
       });
+      ctx.restore();
     }
 
-    // 6. Capture Prism Orb + Absorption Beam
     if (b.orb) {
       if (b.orb.beam && b.orb.beam > 0.05) {
         ctx.save();
@@ -5166,15 +4916,15 @@ const BattleEngine = (() => {
         ctx.restore();
       }
       ctx.save();
-      ctx.translate(Math.round(b.orb.x - totalCamX * 0.25), Math.round(b.orb.y));
+      ctx.scale(0.5, 0.5);
+      ctx.translate(Math.round((b.orb.x - totalCamX * 0.25) * 2), Math.round(b.orb.y * 2));
       ctx.rotate(b.orb.rot || 0);
-      const s = Math.round(14 * (b.orb.scale || 1));
+      const s = Math.round(26 * (b.orb.scale || 1));
       const icon = b.orb.closed ? ASSETS.icons.orbClosed : ASSETS.icons.orb;
       ctx.drawImage(icon, -s / 2, -s / 2, s, s);
       ctx.restore();
     }
 
-    // 7. Jagged Electric Bolts
     for (const bolt of b.bolts) {
       ctx.save();
       ctx.strokeStyle = bolt.color;
@@ -5194,7 +4944,6 @@ const BattleEngine = (() => {
       ctx.restore();
     }
 
-    // 8. Elemental & Impact Particles
     for (const pt of b.particles) {
       ctx.save();
       ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
@@ -5211,7 +4960,6 @@ const BattleEngine = (() => {
       ctx.restore();
     }
 
-    // 9. Floating Damage / Level-Up / Capture Numbers
     for (const fl of b.floats) {
       ctx.save();
       ctx.globalAlpha = Math.max(0, fl.life / fl.maxLife);
@@ -5221,10 +4969,9 @@ const BattleEngine = (() => {
     }
 
     ctx.restore();
-
-    // 10. Crisp Non-Zoomed Gen V Arrow-Ribbon HUD Plates & Translucent Glass Dialogue Strip
     drawHudPlates(ctx);
     drawRetroDialogueBox(ctx);
+    ctx.restore();
   }
 
   return {
@@ -6212,10 +5959,10 @@ function getNextObjective(state) {
 }
 
 // ============================================================================
-// MAIN GAME ENGINE (256x192 NATIVE PIXEL-ART CANVAS)
+// MAIN GAME ENGINE (512x384 NATIVE 32-BIT PIXEL-ART CANVAS)
 // ============================================================================
 const Game = (() => {
-  const W = 256, H = 192, TILE = 16;
+  const W = 512, H = 384, TILE = 32;
   let canvas, ctx;
   let scene = "title"; // title, register, overworld, battle, ending
   let state = null;
@@ -6429,14 +6176,14 @@ const Game = (() => {
     state.party.forEach(m => { m.hp = m.maxHp; });
     AudioEngine.play("heal");
     // Spawn sparkling heal particles around player
-    const px = state.x * TILE + 8, py = state.y * TILE + 8;
+    const px = state.x * TILE + 16, py = state.y * TILE + 16;
     for (let i = 0; i < 18; i++) {
       const ang = (Math.PI * 2 * i) / 18;
       overworldParticles.push({
         x: px, y: py,
-        vx: Math.cos(ang) * 26, vy: Math.sin(ang) * 26 - 16,
+        vx: Math.cos(ang) * 52, vy: Math.sin(ang) * 52 - 30,
         color: i % 2 === 0 ? "#fb7185" : "#4ade80",
-        life: 0.7, maxLife: 0.7, size: 2
+        life: 0.7, maxLife: 0.7, size: 4
       });
     }
     SaveManager.save(state);
@@ -6585,16 +6332,16 @@ const Game = (() => {
     // 3. Tall Grass / Crystal Dust Encounter Check with Cooldown!
     if (ch === "G") {
       // Spawn visible grass rustle / crystal sparkle particles!
-      const px = state.x * TILE + 8, py = state.y * TILE + 12;
+      const px = state.x * TILE + 16, py = state.y * TILE + 24;
       const pCol = map.theme === "cave" ? "#67e8f9" : (map.theme === "arena" ? "#2dd4bf" : "#86efac");
       for (let i = 0; i < 6; i++) {
         overworldParticles.push({
-          x: px + (Math.random() - 0.5) * 10,
+          x: px + (Math.random() - 0.5) * 20,
           y: py,
-          vx: (Math.random() - 0.5) * 34,
-          vy: -14 - Math.random() * 18,
+          vx: (Math.random() - 0.5) * 68,
+          vy: -28 - Math.random() * 34,
           color: pCol,
-          life: 0.35, maxLife: 0.35, size: 2
+          life: 0.35, maxLife: 0.35, size: 4
         });
       }
 
@@ -6887,18 +6634,17 @@ const Game = (() => {
     } else if (scene === "battle") {
       BattleEngine.update(dt);
     } else if (scene === "ending") {
-      // Celebratory fireworks!
       if (Math.random() < dt * 2.2) {
-        const fx = 36 + Math.random() * 184;
-        const fy = 20 + Math.random() * 68;
+        const fx = 72 + Math.random() * 368;
+        const fy = 40 + Math.random() * 136;
         const cols = ["#fde047", "#38bdf8", "#f472b6", "#4ade80", "#fb923c"];
         const c = cols[Math.floor(Math.random() * cols.length)];
         for (let i = 0; i < 16; i++) {
           const ang = (Math.PI * 2 * i) / 16;
           fireworks.push({
             x: fx, y: fy,
-            vx: Math.cos(ang) * (24 + Math.random() * 32),
-            vy: Math.sin(ang) * (24 + Math.random() * 32),
+            vx: Math.cos(ang) * (48 + Math.random() * 64),
+            vy: Math.sin(ang) * (48 + Math.random() * 64),
             color: c, life: 0.9, maxLife: 0.9
           });
         }
@@ -6909,7 +6655,7 @@ const Game = (() => {
         if (fw.life <= 0) { fireworks.splice(i, 1); continue; }
         fw.x += fw.vx * dt;
         fw.y += fw.vy * dt;
-        fw.vy += 26 * dt;
+        fw.vy += 52 * dt;
       }
     }
   }
@@ -6954,17 +6700,18 @@ const Game = (() => {
   }
 
   function renderTitle() {
-    // Rich animated Gen V twilight-dawn sky + parallax landscape
+    ctx.save();
+    ctx.scale(2, 2);
+    const LW = 256;
     const g = ctx.createLinearGradient(0, 0, 0, 126);
     g.addColorStop(0, "#0b1332");
     g.addColorStop(0.5, "#1e3a8a");
     g.addColorStop(0.85, "#38bdf8");
     g.addColorStop(1, "#fef08a");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, W, 126);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, LW, 126);
 
-    // Twinkling stars
     for (let i = 0; i < 24; i++) {
-      const sx = (i * 37 + 11) % W;
+      const sx = (i * 37 + 11) % LW;
       const sy = (i * 17 + 5) % 62;
       if (Math.sin(time * 3 + i) > -0.2) {
         ctx.fillStyle = i % 3 === 0 ? "#fef08a" : "#e0f2fe";
@@ -6972,7 +6719,6 @@ const Game = (() => {
       }
     }
 
-    // Drifting clouds
     ctx.fillStyle = "rgba(255,255,255,0.8)";
     for (let i = 0; i < 4; i++) {
       const cx = Math.round(((i * 78 + time * 8) % 300) - 32);
@@ -6981,7 +6727,6 @@ const Game = (() => {
       ctx.fillRect(cx + 5, cy - 3, 15, 4);
     }
 
-    // Parallax mountain range
     ctx.fillStyle = "#1e293b";
     for (let i = 0; i < 7; i++) {
       const mx = Math.round(((i * 52 - time * 4) % 364 + 364) % 364 - 52);
@@ -6990,25 +6735,24 @@ const Game = (() => {
       ctx.fill();
     }
 
-    // Sparkling lake + emerald meadow bank
-    ctx.fillStyle = "#0284c7"; ctx.fillRect(0, 122, W, 30);
+    ctx.fillStyle = "#0284c7"; ctx.fillRect(0, 122, LW, 30);
     ctx.fillStyle = "#7dd3fc";
     for (let i = 0; i < 10; i++) {
       const rx = Math.round(((i * 31 + time * 14) % 260) - 10);
       ctx.fillRect(rx, 127 + (i % 3) * 6, 10, 1);
     }
-    ctx.fillStyle = "#228b3b"; ctx.fillRect(0, 144, W, 48);
-    ctx.fillStyle = "#4ade80"; ctx.fillRect(0, 144, W, 3);
+    ctx.fillStyle = "#228b3b"; ctx.fillRect(0, 144, LW, 48);
+    ctx.fillStyle = "#4ade80"; ctx.fillRect(0, 144, LW, 3);
 
-    // Three animated starters parading/breathing on the sunlit ridge!
-    drawAnimatedCreature(ctx, "pyrofox",  46, 174, { scale: 1.35, time: time, facingRight: true });
-    drawAnimatedCreature(ctx, "aqualot", 128, 178, { scale: 1.4,  time: time + 0.9, facingRight: false });
-    drawAnimatedCreature(ctx, "florabud", 210, 174, { scale: 1.35, time: time + 1.8, facingRight: false });
+    ctx.save();
+    ctx.scale(0.5, 0.5);
+    drawAnimatedCreature(ctx, "pyrofox",   92, 348, { scale: 1.5,  time: time, facingRight: true });
+    drawAnimatedCreature(ctx, "aqualot",  256, 356, { scale: 1.55, time: time + 0.9, facingRight: false });
+    drawAnimatedCreature(ctx, "florabud", 420, 348, { scale: 1.5,  time: time + 1.8, facingRight: false });
+    ctx.restore();
 
-    // Original Pixel-Art Game Logo Banner!
     const bob = Math.sin(time * 2.6) * 2;
     const ly = Math.round(24 + bob);
-    // Emblem plate
     ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
     ctx.fillRect(26, ly - 4, 204, 52);
     ctx.strokeStyle = "#facc15";
@@ -7018,10 +6762,8 @@ const Game = (() => {
     ctx.lineWidth = 1;
     ctx.strokeRect(30.5, ly + 0.5, 195, 43);
 
-    // Prism Orb emblem beside title
-    ctx.drawImage(ASSETS.icons.orbClosed, 36, ly + 7, 18, 18);
+    ctx.drawImage(ASSETS.icons.orbClosed, 35, ly + 6, 20, 20);
 
-    // Crisp drop-shadowed POKÉMATH title
     ctx.font = "bold 22px monospace";
     ctx.textAlign = "center";
     ctx.fillStyle = "#0f172a";
@@ -7033,7 +6775,6 @@ const Game = (() => {
     ctx.fillStyle = "#7dd3fc";
     ctx.fillText("THE MATHEMATICS JOURNEY", 136, ly + 37);
 
-    // Blinking prompt pill
     if (Math.floor(time * 2.4) % 2 === 0) {
       ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
       ctx.fillRect(66, 94, 124, 16);
@@ -7044,32 +6785,36 @@ const Game = (() => {
       ctx.fillText("PRESS START TO BEGIN", 128, 105);
     }
     ctx.textAlign = "left";
+    ctx.restore();
   }
 
   function renderRegister() {
-    // Professor Pascal's Lab Background (Gen V clean cyan-teal studio)
-    const g = ctx.createLinearGradient(0, 0, 0, H);
+    ctx.save();
+    ctx.scale(2, 2);
+    const LW = 256, LH = 192;
+    const g = ctx.createLinearGradient(0, 0, 0, LH);
     g.addColorStop(0, "#0f172a");
     g.addColorStop(0.55, "#164e63");
     g.addColorStop(1, "#0e7490");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, LW, LH);
 
-    // Subtle geometric probability grid
     ctx.strokeStyle = "rgba(186, 230, 253, 0.12)";
     ctx.lineWidth = 1;
-    for (let x = 0; x < W; x += 16) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-    for (let y = 0; y < H; y += 16) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+    for (let x = 0; x < LW; x += 16) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, LH); ctx.stroke(); }
+    for (let y = 0; y < LH; y += 16) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(LW, y); ctx.stroke(); }
 
     if (regStep === "name") {
-      // Professor Pascal & Player preview
       ctx.fillStyle = "rgba(15,23,42,0.75)";
       ctx.beginPath(); ctx.ellipse(84, 114, 34, 10, 0, 0, Math.PI * 2); ctx.fill();
       ctx.beginPath(); ctx.ellipse(176, 114, 34, 10, 0, 0, Math.PI * 2); ctx.fill();
 
       const profSpr = ASSETS.npcs.prof.down[0];
       const plySpr = ASSETS.player.down[Math.floor(time * 4) % 3];
-      ctx.drawImage(profSpr, 62, 54, 44, 58);
-      ctx.drawImage(plySpr, 154, 54, 44, 58);
+      ctx.save();
+      ctx.scale(0.5, 0.5);
+      ctx.drawImage(profSpr, 124, 104, 88, 116);
+      ctx.drawImage(plySpr, 308, 104, 88, 116);
+      ctx.restore();
 
       ctx.fillStyle = "#0f172a";
       ctx.fillRect(8, 134, 240, 50);
@@ -7092,14 +6837,12 @@ const Game = (() => {
         const selected = idx === regStarterIdx;
         const cr = CREATURE_BY_ID[sid];
         const x = positions[idx];
-        // Pedestal
         ctx.fillStyle = selected ? TYPE_META[cr.type].color : "#1e293b";
         ctx.beginPath(); ctx.ellipse(x, 112, 32, 10, 0, 0, Math.PI * 2); ctx.fill();
         ctx.fillStyle = selected ? TYPE_META[cr.type].light : "#334155";
         ctx.beginPath(); ctx.ellipse(x, 110, 26, 7, 0, 0, Math.PI * 2); ctx.fill();
 
         if (selected) {
-          // Glowing selection pillar & arrow
           ctx.fillStyle = "rgba(254, 240, 138, 0.16)";
           ctx.fillRect(x - 24, 26, 48, 86);
           const ay = Math.round(32 + Math.sin(time * 6) * 3);
@@ -7107,18 +6850,20 @@ const Game = (() => {
           ctx.fillRect(x - 4, ay, 8, 3); ctx.fillRect(x - 2, ay + 3, 4, 3);
         }
 
-        drawAnimatedCreature(ctx, sid, x, 110, {
-          scale: selected ? 1.55 : 1.15,
+        ctx.save();
+        ctx.scale(0.5, 0.5);
+        drawAnimatedCreature(ctx, sid, x * 2, 110 * 2, {
+          scale: selected ? 1.72 : 1.28,
           time: time + idx * 0.8,
           facingRight: false
         });
+        ctx.restore();
 
         ctx.fillStyle = selected ? "#ffffff" : "#94a3b8";
         ctx.font = "bold 8px monospace";
         ctx.fillText(cr.name, x, 130);
       });
 
-      // Selected Starter Stats Box on Canvas
       const sel = CREATURE_BY_ID[STARTER_IDS[regStarterIdx]];
       ctx.textAlign = "left";
       ctx.fillStyle = "#0f172a"; ctx.fillRect(8, 138, 240, 48);
@@ -7129,18 +6874,19 @@ const Game = (() => {
       ctx.fillText(`${sel.name}  [${sel.type}]   HP:${sel.baseHp}  ATK:${sel.baseAtk}`, 16, 152);
       ctx.fillStyle = "#e2e8f0";
       ctx.font = "7.5px monospace";
-      // Wrap description into 2 lines
       const d = sel.description;
       const cut = d.lastIndexOf(" ", 44);
       ctx.fillText(d.slice(0, cut), 16, 166);
       ctx.fillText(d.slice(cut + 1), 16, 177);
     } else {
-      // Personalized Welcome Screen!
       const sid = STARTER_IDS[regStarterIdx];
       const cr = CREATURE_BY_ID[sid];
       ctx.fillStyle = "rgba(56, 189, 248, 0.2)";
       ctx.beginPath(); ctx.ellipse(128, 114, 52, 16, 0, 0, Math.PI * 2); ctx.fill();
-      drawAnimatedCreature(ctx, sid, 128, 112, { scale: 1.9, time, facingRight: false });
+      ctx.save();
+      ctx.scale(0.5, 0.5);
+      drawAnimatedCreature(ctx, sid, 256, 224, { scale: 2.1, time, facingRight: false });
+      ctx.restore();
 
       ctx.fillStyle = "#0f172a"; ctx.fillRect(8, 132, 240, 52);
       ctx.strokeStyle = "#facc15"; ctx.strokeRect(9.5, 133.5, 237, 49);
@@ -7152,6 +6898,7 @@ const Game = (() => {
       ctx.fillText(`You and ${cr.name} are ready to begin your`, 16, 160);
       ctx.fillText("One-to-Two-Step Equations Journey!", 16, 172);
     }
+    ctx.restore();
   }
 
   function renderOverworld() {
@@ -7159,7 +6906,6 @@ const Game = (() => {
     const T = ASSETS.tiles;
     const animF = Math.floor(time * 3.5) % 3;
 
-    // Interpolated player world pixel coordinates
     let px = state.x * TILE;
     let py = state.y * TILE;
     if (move.active) {
@@ -7168,22 +6914,19 @@ const Game = (() => {
       py = (move.fromY + (move.toY - move.fromY) * f) * TILE;
     }
 
-    // Smooth camera clamped cleanly to map bounds
     const mapW = map.rows[0].length * TILE;
     const mapH = map.rows.length * TILE;
-    let camX = Math.round(px + 8 - W / 2);
-    let camY = Math.round(py + 8 - H / 2);
+    let camX = Math.round(px + 16 - W / 2);
+    let camY = Math.round(py + 16 - H / 2);
     camX = Math.max(0, Math.min(Math.max(0, mapW - W), camX));
     camY = Math.max(0, Math.min(Math.max(0, mapH - H), camY));
 
     ctx.save();
     ctx.translate(-camX, -camY);
 
-    // Base background fill
     ctx.fillStyle = map.theme === "cave" ? "#18182b" : (map.theme === "arena" ? "#1e293b" : "#3a7d38");
     ctx.fillRect(camX, camY, W, H);
 
-    // Pass 1: Ground layer + flat features
     const startCol = Math.max(0, Math.floor(camX / TILE));
     const endCol = Math.min(map.rows[0].length - 1, Math.ceil((camX + W) / TILE));
     const startRow = Math.max(0, Math.floor(camY / TILE));
@@ -7196,7 +6939,6 @@ const Game = (() => {
         const ch = map.rows[ty][tx];
         const wx = tx * TILE, wy = ty * TILE;
 
-        // Draw base floor appropriate to map theme
         if (map.theme === "cave") ctx.drawImage(T.caveFloor, wx, wy);
         else if (map.theme === "city") ctx.drawImage(T.cityFloor, wx, wy);
         else if (map.theme === "arena") ctx.drawImage(T.arenaMarble, wx, wy);
@@ -7222,27 +6964,26 @@ const Game = (() => {
           ctx.drawImage(pathTile, wx, wy);
           if (isGateLocked(ch)) ctx.drawImage(T.gateLocked[animF], wx, wy);
         } else if (ch === "#") {
-          ySortedDrawables.push({ sortY: wy + 15, draw: () => ctx.drawImage(T.fence, wx, wy) });
+          ySortedDrawables.push({ sortY: wy + 30, draw: () => ctx.drawImage(T.fence, wx, wy) });
         } else if (ch === "R") {
-          ySortedDrawables.push({ sortY: wy + 15, draw: () => ctx.drawImage(T.rock, wx, wy) });
+          ySortedDrawables.push({ sortY: wy + 30, draw: () => ctx.drawImage(T.rock, wx, wy) });
         } else if (ch === "K") {
           const prop = map.theme === "arena" ? T.brazier[animF] : T.crystal;
-          ySortedDrawables.push({ sortY: wy + 15, draw: () => ctx.drawImage(prop, wx, wy) });
+          ySortedDrawables.push({ sortY: wy + 30, draw: () => ctx.drawImage(prop, wx, wy) });
         } else if (ch === "S") {
-          ySortedDrawables.push({ sortY: wy + 15, draw: () => ctx.drawImage(T.sign, wx, wy) });
+          ySortedDrawables.push({ sortY: wy + 30, draw: () => ctx.drawImage(T.sign, wx, wy) });
         } else if (ch === "T") {
           if (map.theme === "cave") {
             ctx.drawImage(T.caveWall, wx, wy);
           } else if (map.theme === "arena") {
             ctx.drawImage(T.arenaWall, wx, wy);
           } else {
-            ySortedDrawables.push({ sortY: wy + 15, draw: () => ctx.drawImage(T.tree, wx, wy - 4) });
+            ySortedDrawables.push({ sortY: wy + 30, draw: () => ctx.drawImage(T.tree, wx, wy - 8) });
           }
         }
       }
     }
 
-    // Add Buildings to Y-sorted layer
     for (const bld of map.buildings || []) {
       const spr = T[bld.sprite];
       if (!spr) continue;
@@ -7252,43 +6993,39 @@ const Game = (() => {
       });
     }
 
-    // Add NPCs to Y-sorted layer (with exclamation indicator above unbeaten bosses!)
     for (const npc of map.npcs || []) {
       const frames = ASSETS.npcs[npc.sprite];
       if (!frames) continue;
       const spr = frames[npc.dir || "down"][0];
       const nx = npc.x * TILE, ny = npc.y * TILE;
       ySortedDrawables.push({
-        sortY: ny + 16,
+        sortY: ny + 32,
         draw: () => {
-          ctx.fillStyle = "rgba(10,20,30,0.32)";
-          ctx.beginPath(); ctx.ellipse(nx + 8, ny + 15, 6, 2.5, 0, 0, Math.PI * 2); ctx.fill();
-          ctx.drawImage(spr, nx, ny - 5);
-          // Golden crown/exclamation marker over unbeaten gym leader / champion
+          ctx.fillStyle = "rgba(10,20,30,0.34)";
+          ctx.beginPath(); ctx.ellipse(nx + 16, ny + 30, 11, 5, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.drawImage(spr, nx, ny - 10);
           if (npc.bossId) {
             const boss = BOSSES[npc.bossId];
             if (!state.badges.includes(boss.badgeId)) {
-              const bob = Math.round(Math.sin(time * 6) * 1.5);
-              ctx.fillStyle = "#0f172a"; ctx.fillRect(nx + 4, ny - 15 + bob, 8, 9);
-              ctx.fillStyle = "#facc15"; ctx.fillRect(nx + 5, ny - 14 + bob, 6, 7);
-              ctx.fillStyle = "#0f172a"; ctx.fillRect(nx + 7, ny - 13 + bob, 2, 3);
-              ctx.fillRect(nx + 7, ny - 9 + bob, 2, 1);
+              const bob = Math.round(Math.sin(time * 6) * 3);
+              ctx.fillStyle = "#0f172a"; ctx.fillRect(nx + 9, ny - 28 + bob, 14, 16);
+              ctx.fillStyle = "#facc15"; ctx.fillRect(nx + 11, ny - 26 + bob, 10, 12);
+              ctx.fillStyle = "#0f172a"; ctx.fillRect(nx + 14, ny - 24 + bob, 4, 5);
+              ctx.fillRect(nx + 14, ny - 17 + bob, 4, 2);
             }
           }
         }
       });
     }
 
-    // Add Player Sprite to Y-sorted layer
     const walkFrame = move.active ? (move.stepToggle ? 1 : 2) : 0;
     const pSpr = ASSETS.player[state.dir][walkFrame];
     ySortedDrawables.push({
-      sortY: py + 16,
+      sortY: py + 32,
       draw: () => {
-        ctx.fillStyle = "rgba(10,20,30,0.35)";
-        ctx.beginPath(); ctx.ellipse(Math.round(px) + 8, Math.round(py) + 15, 6, 2.6, 0, 0, Math.PI * 2); ctx.fill();
-        ctx.drawImage(pSpr, Math.round(px), Math.round(py) - 5);
-        // Tall grass foreground blades overlap player's feet!
+        ctx.fillStyle = "rgba(10,20,30,0.36)";
+        ctx.beginPath(); ctx.ellipse(Math.round(px) + 16, Math.round(py) + 30, 11, 5, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.drawImage(pSpr, Math.round(px), Math.round(py) - 10);
         const curTile = getTileChar(map, Math.round(px / TILE), Math.round(py / TILE));
         if (curTile === "G" && map.theme !== "cave" && map.theme !== "arena") {
           ctx.drawImage(T.tallGrassFront[animF], Math.round(px / TILE) * TILE, Math.round(py / TILE) * TILE);
@@ -7299,7 +7036,6 @@ const Game = (() => {
     ySortedDrawables.sort((a, b) => a.sortY - b.sortY);
     for (const d of ySortedDrawables) d.draw();
 
-    // Overworld Particles (grass rustles, heal sparkles)
     for (const pt of overworldParticles) {
       ctx.save();
       ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
@@ -7310,106 +7046,101 @@ const Game = (() => {
 
     ctx.restore();
 
-    // Area Banner Slide-In (Gen V sleek dark corner plaque!)
     if (areaBanner.timer > 0) {
       const slide = areaBanner.timer > 2.4 ? (2.8 - areaBanner.timer) / 0.4
                   : areaBanner.timer < 0.4 ? areaBanner.timer / 0.4 : 1;
-      const by = Math.round(-28 + slide * 32);
+      const by = Math.round(-56 + slide * 64);
       ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
-      ctx.fillRect(6, by, 134, 24);
+      ctx.fillRect(12, by, 268, 48);
       ctx.strokeStyle = "#38bdf8";
-      ctx.strokeRect(6.5, by + 0.5, 133, 23);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(13, by + 1, 266, 46);
       ctx.fillStyle = "#facc15";
-      ctx.font = "bold 8px monospace";
-      ctx.fillText(areaBanner.text, 12, by + 10);
+      ctx.font = "bold 16px monospace";
+      ctx.fillText(areaBanner.text, 24, by + 20);
       ctx.fillStyle = "#cbd5e1";
-      ctx.font = "7px monospace";
-      ctx.fillText(areaBanner.sub, 12, by + 19);
+      ctx.font = "13px monospace";
+      ctx.fillText(areaBanner.sub, 24, by + 38);
     }
 
-    // Overworld Retro Dialogue Box with Typewriter Effect
     if (overworldDialogue) {
-      const bx = 4, by = 140, bw = 248, bh = 48;
-      ctx.fillStyle = "rgba(15, 23, 42, 0.96)";
+      const bx = 8, by = 280, bw = 496, bh = 96;
+      ctx.fillStyle = "rgba(15, 23, 42, 0.95)";
       ctx.fillRect(bx, by, bw, bh);
       ctx.strokeStyle = "#f8fafc";
-      ctx.strokeRect(bx + 1.5, by + 1.5, bw - 3, bh - 3);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bx + 2, by + 2, bw - 4, bh - 4);
       ctx.strokeStyle = "#38bdf8";
-      ctx.strokeRect(bx + 3.5, by + 3.5, bw - 7, bh - 7);
+      ctx.strokeRect(bx + 6, by + 6, bw - 12, bh - 12);
 
-      ctx.font = "bold 8px monospace";
+      ctx.font = "bold 15px monospace";
       ctx.fillStyle = "#fde047";
-      ctx.fillText(overworldDialogue.speaker.toUpperCase(), bx + 9, by + 13);
+      ctx.fillText(overworldDialogue.speaker.toUpperCase(), bx + 18, by + 26);
 
       const vis = overworldDialogue.text.slice(0, Math.floor(overworldDialogue.shown));
-      ctx.font = "7.5px monospace";
+      ctx.font = "14px monospace";
       ctx.fillStyle = "#f8fafc";
       const words = vis.split(" ");
-      let line = "", y = by + 24;
+      let line = "", y = by + 48;
       for (const w of words) {
         const test = line ? line + " " + w : w;
-        if (ctx.measureText(test).width > bw - 20) {
-          ctx.fillText(line, bx + 9, y);
-          line = w; y += 10;
-          if (y > by + bh - 5) break;
+        if (ctx.measureText(test).width > bw - 40) {
+          ctx.fillText(line, bx + 18, y);
+          line = w; y += 20;
+          if (y > by + bh - 10) break;
         } else {
           line = test;
         }
       }
-      if (line && y <= by + bh - 4) ctx.fillText(line, bx + 9, y);
+      if (line && y <= by + bh - 8) ctx.fillText(line, bx + 18, y);
 
       if (overworldDialogue.shown >= overworldDialogue.text.length && Math.floor(time * 4) % 2 === 0) {
         ctx.fillStyle = "#facc15";
-        ctx.fillRect(bx + bw - 12, by + bh - 10, 5, 3);
-        ctx.fillRect(bx + bw - 11, by + bh - 7, 3, 2);
+        ctx.fillRect(bx + bw - 24, by + bh - 20, 10, 6);
+        ctx.fillRect(bx + bw - 22, by + bh - 14, 6, 4);
       }
     }
   }
 
   function renderEnding() {
-    // Celebratory Grand Theorem Hall with Fireworks + Champion Team!
     const g = ctx.createLinearGradient(0, 0, 0, H);
     g.addColorStop(0, "#0f0728");
     g.addColorStop(0.6, "#312e81");
     g.addColorStop(1, "#1e293b");
     ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
 
-    // Fireworks
     for (const fw of fireworks) {
       ctx.save();
       ctx.globalAlpha = Math.max(0, fw.life / fw.maxLife);
       ctx.fillStyle = fw.color;
-      ctx.fillRect(Math.round(fw.x), Math.round(fw.y), 2, 2);
+      ctx.fillRect(Math.round(fw.x), Math.round(fw.y), 4, 4);
       ctx.restore();
     }
 
-    // Golden Dais
-    ctx.fillStyle = "#991b1b"; ctx.fillRect(0, 140, W, 52);
-    ctx.fillStyle = "#facc15"; ctx.fillRect(0, 140, W, 3);
+    ctx.fillStyle = "#991b1b"; ctx.fillRect(0, 280, W, 104);
+    ctx.fillStyle = "#facc15"; ctx.fillRect(0, 280, W, 6);
 
-    // Champion Banner
     ctx.fillStyle = "rgba(15,23,42,0.88)";
-    ctx.fillRect(20, 12, 216, 40);
-    ctx.strokeStyle = "#facc15"; ctx.lineWidth = 2;
-    ctx.strokeRect(21, 13, 214, 38);
-    ctx.drawImage(ASSETS.icons.badgeChamp, 28, 22, 18, 18);
-    ctx.font = "bold 12px monospace";
+    ctx.fillRect(40, 24, 432, 80);
+    ctx.strokeStyle = "#facc15"; ctx.lineWidth = 3;
+    ctx.strokeRect(42, 26, 428, 76);
+    ctx.drawImage(ASSETS.icons.badgeChamp, 56, 44, 36, 36);
+    ctx.font = "bold 24px monospace";
     ctx.textAlign = "center";
     ctx.fillStyle = "#fde047";
-    ctx.fillText("POKÉMATH CHAMPION!", 136, 30);
-    ctx.font = "bold 8px monospace";
+    ctx.fillText("POKÉMATH CHAMPION!", 272, 60);
+    ctx.font = "bold 15px monospace";
     ctx.fillStyle = "#7dd3fc";
     const rating = computeMasteryRating(state);
-    ctx.fillText(`${state.trainerName} — Rank ${rating.rank}: ${rating.title}`, 136, 44);
+    ctx.fillText(`${state.trainerName} — Rank ${rating.rank}: ${rating.title}`, 272, 88);
     ctx.textAlign = "left";
 
-    // Draw player + up to 3 top party creatures celebrating!
     const ply = ASSETS.player.down[0];
-    ctx.drawImage(ply, 112, 92, 32, 42);
+    ctx.drawImage(ply, 224, 184, 64, 84);
     const showMons = state.party.slice(0, 3);
-    const monXs = [52, 198, 20];
+    const monXs = [104, 396, 48];
     showMons.forEach((m, i) => {
-      drawAnimatedCreature(ctx, m.id, monXs[i], 146, { scale: 1.35, time: time + i * 0.7, facingRight: i === 0 });
+      drawAnimatedCreature(ctx, m.id, monXs[i], 292, { scale: 1.55, time: time + i * 0.7, facingRight: i === 0 });
     });
   }
 
